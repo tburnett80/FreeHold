@@ -1,0 +1,92 @@
+# Standards
+
+Design, build and testing rules for the FreeHold server: a .NET process, run in Docker, that backs up data from mobile clients.
+
+The mobile clients live in separate repositories. The server will include an admin web interface (see `ROADMAP.md`); its rules are added here when it is designed. A web client for users' own data is a later phase.
+
+## Principles
+
+- **Data sovereignty.** User data stays on the user's server. No third-party services, telemetry or cloud dependencies without an explicit decision.
+- **Never lose data.** When correctness and speed conflict, choose correctness.
+- **User content is opaque to the server.** It never inspects content, and cannot read it when the user has encryption on.
+- **Keep it small.** Prefer the framework over a new package. Ask before adding a dependency.
+
+## .NET
+
+- Target .NET 10 (LTS). Pin the SDK in `global.json`.
+- Enable `Nullable`, `ImplicitUsings` and `TreatWarningsAsErrors` in `Directory.Build.props`.
+- Manage package versions centrally in `Directory.Packages.props`.
+- I/O is async end to end and passes the `CancellationToken` through. No `.Result` or `.Wait()`.
+- Stream file content. Never buffer a whole upload or download in memory.
+- Register services with dependency injection; bind configuration to validated options classes.
+- A package with a known vulnerability fails the build. Raise it to a patched version; do not silence the warning.
+- Log with `ILogger` and message templates, to stdout. No PII, tokens or keys in logs.
+
+## Layout
+
+```
+src/        solution (FreeHold.slnx), global.json, Directory.*.props and the projects
+src/tests/  one test project; tiers are separated by category (see TESTING.md)
+```
+
+- Scripts are Bash (`scripts/`), not .NET programs. `dotnet` is for the application and its tests.
+
+## Data
+
+- Metadata (users, devices, file index) lives in a database behind a vendor-neutral Accessor contract (see `ARCHITECTURE.md`). PostgreSQL is the first implementation; every supported database has integration tests.
+- Schema changes go through versioned migrations committed to the repository. An upgrade must not lose data.
+- File content lives in a mounted volume, not in the database.
+- Contacts and calendar entries are stored as database records.
+
+## Security
+
+### Authentication
+
+- Clients authenticate with an external OpenID Connect provider. The server validates tokens and never stores passwords.
+- Use standard OIDC only, so any compliant provider works. No provider-specific code.
+- Every endpoint except health requires a valid token.
+- Users can reach only their own data.
+
+### Encryption
+
+- Encryption is the user's choice (see `REQUIREMENTS.md`). Clients do all encryption and decryption; the server handles content the same way either way.
+- The server never receives private keys.
+- Each file or record is encrypted with its own random key, and that key is encrypted with the user's public key.
+- Metadata records whether each item is encrypted.
+- All clients use the `age` format. Before the first mobile release, a trial must show that a large video encrypted on one platform decrypts on the other, with acceptable speed and memory use.
+- No server feature may depend on reading file content (thumbnails, search, content inspection).
+- Checksums are computed over the bytes the client sends, encrypted or not.
+- With encryption on, the client also encrypts file names and other sensitive metadata.
+
+### Transport
+
+- A reverse proxy terminates HTTPS. The container serves HTTP and must not be exposed directly to the internet.
+- Accept forwarded headers only from configured, trusted proxies.
+
+## Local development
+
+- Start the server with Aspire (`src/FreeHold.AppHost`).
+- Add a container there with the first code that uses it, not before.
+- Metrics and traces are sent only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Aspire sets it to its local dashboard.
+- Aspire's dashboard telemetry is turned off in its launch settings.
+
+## Docker
+
+- Multi-stage build: SDK image to build, chiseled ASP.NET runtime image to run.
+- Run as a non-root user.
+- Configure through environment variables. No secrets in the image or the repository.
+- All persistent data goes in mounted volumes. Replacing the container must lose nothing.
+- Expose an HTTP health endpoint. The image has no shell or `curl`, so checks come from outside the container.
+- `docker build` must work from a clean checkout with no local setup.
+
+## Testing
+
+See `TESTING.md`.
+
+## Definition of done
+
+- `dotnet build` passes with no warnings.
+- `./scripts/test.sh` passes, with no tests skipped to get there.
+- Line coverage on new and changed lines is at or above 80%.
+- `docker build` succeeds when the change affects the build or runtime.
+- Docs affected by the change are updated.

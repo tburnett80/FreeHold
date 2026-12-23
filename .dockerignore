@@ -1,0 +1,6 @@
+# Only what the server image needs.
+*
+!src
+**/bin
+**/obj
+**/.claude

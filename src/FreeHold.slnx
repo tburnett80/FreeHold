@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="FreeHold.Api/FreeHold.Api.csproj" />
+    <Project Path="FreeHold.AppHost/FreeHold.AppHost.csproj" />
+    <Project Path="FreeHold.Core/FreeHold.Core.csproj" />
+    <Project Path="FreeHold.ServiceDefaults/FreeHold.ServiceDefaults.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FreeHold.Tests/FreeHold.Tests.csproj" />
+  </Folder>
+</Solution>
