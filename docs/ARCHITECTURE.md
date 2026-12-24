@@ -26,9 +26,11 @@ src/FreeHold.Core             class library: Managers, Engines, Accessors, DTOs
 src/FreeHold.AppHost          Aspire: starts the server and its containers locally
 src/FreeHold.ServiceDefaults  health checks, logging and metrics setup for the API
 src/tests/FreeHold.Tests      one test project (see TESTING.md)
+dev/                          settings for local development and test containers
 scripts/                      Bash scripts; test.sh runs the tests in a container
 ```
 
+- The schema and data scripts live beside this repository, in `../database/`, with an image per database that applies them. The server never runs them.
 - Layers and Accessor implementations are separated by namespace inside `FreeHold.Core`, not by project (for example `FreeHold.Core.Accessors.Postgres`).
 - `FreeHold.Core` has no HTTP or ASP.NET Core dependencies. The API extracts what it needs from the request (user identity, headers, body stream) and passes it into the core as parameters.
 - `FreeHold.AppHost` is for local development only and is never deployed. Containers the server needs, such as a database or Redis, are added there.
@@ -58,6 +60,8 @@ scripts/                      Bash scripts; test.sh runs the tests in a containe
 ### Accessors
 
 - Contracts are generic and named for their purpose, for example `GetProfileAsync(int id)`. Queries, drivers and other product differences stay inside the concrete class.
+- Every supported product has its own concrete class behind the shared interface, for example `PostgresUserAccessor` and `SqlServerUserAccessor`. This holds even when their code is the same today: a change for one product must not put another at risk. Do not merge them or give them a shared base class.
+- The interface declares the inputs and the shape of the result. Managers and Engines use only the interface and never know which product is behind it.
 - Target protocols and standards over products.
 - Return DTOs owned by the logic layer, never persistence or vendor models.
 
@@ -65,7 +69,8 @@ scripts/                      Bash scripts; test.sh runs the tests in a containe
 
 - Every Manager, Engine and Accessor has an interface and is resolved through IoC.
 - Follow SOLID. To add support or make a risky change, write a new class that implements the contract and switch the registration.
-- Configuration bound at startup chooses the concrete classes, for example PostgreSQL or SQL Server.
+- Configuration drives the wiring. At startup it is bound to validated models first; the registrations are then built from those models, with the concrete classes the chosen settings need. `Database:Provider` chooses PostgreSQL (the default) or SQL Server.
+- Only the setup extensions look at such a setting. Nothing resolved from IoC checks which product is in use.
 - Extension methods do the registration and setup. They sit outside the three layers.
 
 ## Pipelines and data
@@ -75,7 +80,18 @@ scripts/                      Bash scripts; test.sh runs the tests in a containe
 
 ## Partial failure
 
-An operation that fails part way is rolled back. For example, if the file is saved but the metadata update fails, the Manager undoes the file change where possible. The detailed design is still open, including what happens when the process stops mid-operation or the undo itself fails.
+An operation that fails part way is rolled back. For example, if the file is saved but the metadata update fails, the Manager undoes the file change where possible.
+
+An upload runs in this order, so a listed file always has its content:
+
+1. Write the content to `incoming/` while computing its checksum.
+2. Compare size and checksum with what the client stated.
+3. Move the content to `content/`.
+4. Add the file to the database, checking the user's limit again in the same transaction.
+
+- A failure before step 4 removes the content.
+- If step 4 fails without a clear answer, the content is removed only once the database confirms that no file uses it.
+- If the process stops part way, or the undo fails, unused content can stay on disk. It is never listed. Nothing cleans it up yet.
 
 ## Contact and calendar sync
 
@@ -101,4 +117,5 @@ Not everything fits these three layers. Discuss exceptions during design. Keep i
 ## To be defined
 
 - Specific pipeline patterns.
-- File sync protocol and partial failure handling.
+- File sync protocol, including resuming interrupted uploads.
+- Cleaning up unused content.

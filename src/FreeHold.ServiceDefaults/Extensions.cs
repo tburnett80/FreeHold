@@ -96,7 +96,7 @@ public static class Extensions
     {
         // Available in every environment so Docker and the admin can check the server.
         // The response is only a status word; do not add details here without requiring sign-in.
-        app.MapHealthChecks(HealthEndpointPath);
+        app.MapHealthChecks(HealthEndpointPath).AllowAnonymous();
 
         if (app.Environment.IsDevelopment())
         {
@@ -104,7 +104,7 @@ public static class Extensions
             app.MapHealthChecks(AlivenessEndpointPath, new HealthCheckOptions
             {
                 Predicate = r => r.Tags.Contains("live")
-            });
+            }).AllowAnonymous();
         }
 
         return app;

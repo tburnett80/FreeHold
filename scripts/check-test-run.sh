@@ -70,12 +70,14 @@ for report in "${reports[@]}"; do
         }
         function exists(path,    r) { r = (getline x < path); close(path); return r >= 0 }
         { sub(/^[ \t\r]+/, ""); sub(/[ \t\r]+$/, "") }
-        /^<source>/ { s = $0; sub(/^<source>/, "", s); sub(/<\/source>.*$/, "", s); sources[++nsources] = s; next }
+        /^<source>/ { s = $0; sub(/^<source>/, "", s); sub(/<\/source>.*$/, "", s); sub(/\/+$/, "", s); sources[++nsources] = s; next }
         /^<class / {
             name = attr($0, "filename"); path = ""
+            # Generated code is not ours to test, and may not exist on disk.
+            if (name ~ /(^|\/)obj\//) next
             sources[nsources + 1] = root
             for (i = 1; i <= nsources + 1; i++) { if (exists(sources[i] "/" name)) { path = sources[i] "/" name; break } }
-            if (path == "") { print "The coverage report names a file that does not exist: " name; exit 1 }
+            if (path == "") { print "The coverage report names a file that does not exist: " name > "/dev/stderr"; exit 1 }
             if (index(path, root "/") == 1) path = substr(path, length(root) + 2)
             inMethod = 0; next
         }

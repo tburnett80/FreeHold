@@ -11,7 +11,7 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 **Goal:** an empty server that builds, tests and runs the same way everywhere.
 
 - Solution with the API, core and test projects.
-- Aspire for local development. PostgreSQL and Keycloak are added there when phase 1 needs them.
+- Aspire for local development. Containers are added there when a phase needs them.
 - `scripts/test.sh` and Dockerfile.
 - Health endpoint.
 
@@ -22,12 +22,14 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 **Goal:** one iPhone backs up one file and gets it back.
 
 - Server: sign-in, upload, list and download, with each user limited to their own data.
+- Limits on file size and on each user's total, on by default.
+- A PostgreSQL image that creates the tables, separate from the server.
 - Anyone who can sign in may use the server; approval comes in phase 2.
 - App: the iPhone app, doing only this, installed on a real phone.
 - An API description the apps can build against.
 - First `age` trial: encrypt and decrypt a large video on an iPhone.
 
-**Covers:** the first part of R1 and R5.
+**Covers:** the first part of R1, R5, R22 and R23.
 
 **Done when:** a file uploaded from an iPhone is downloaded to a freshly installed app and is identical.
 
@@ -49,7 +51,7 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 - Automatic backup that resumes after interruptions.
 - First trial with real users, all on iPhone. They keep their existing photo backup running.
 - Delete settings and recovery of deleted items.
-- Uploads stop when a limit or the disk is full, and the user and admin are told.
+- The user and admin are told when a limit or the disk is full. Uploads already stop then, from phase 1.
 - The warning that unencrypted data is readable by whoever runs the server.
 
 **Covers:** R1, R5, R6, R7, R17, R20, R23.

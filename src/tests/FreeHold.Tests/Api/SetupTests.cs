@@ -1,0 +1,129 @@
+using System.Data.Common;
+using System.Net;
+using System.Text.Json;
+using FreeHold.Core.Accessors;
+using FreeHold.Core.Accessors.Postgres;
+using FreeHold.Core.Accessors.SqlServer;
+using FreeHold.Core.Managers;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+using Npgsql;
+
+namespace FreeHold.Tests.Api;
+
+[TestClass]
+[TestCategory("Integration")]
+public sealed class SetupTests
+{
+    public required TestContext TestContext { get; set; }
+
+    [TestMethod]
+    [DataRow(null, typeof(PostgresUserAccessor), typeof(PostgresFileIndexAccessor), typeof(NpgsqlConnection))]
+    [DataRow("PostgreSql", typeof(PostgresUserAccessor), typeof(PostgresFileIndexAccessor), typeof(NpgsqlConnection))]
+    [DataRow("SqlServer", typeof(SqlServerUserAccessor), typeof(SqlServerFileIndexAccessor), typeof(SqlConnection))]
+    public void Services_ByDatabaseProvider_UseThatDatabasesClasses(
+        string? provider, Type users, Type index, Type connectionType)
+    {
+        using var server = new TestServer { DatabaseConnection = "Server=database.invalid" };
+        if (provider is not null)
+        {
+            server.With("Database:Provider", provider);
+        }
+
+        using var scope = server.Services.CreateScope();
+
+        Assert.IsInstanceOfType<FileManager>(scope.ServiceProvider.GetRequiredService<IFileManager>());
+        Assert.IsInstanceOfType(scope.ServiceProvider.GetRequiredService<IUserAccessor>(), users);
+        Assert.IsInstanceOfType(scope.ServiceProvider.GetRequiredService<IFileIndexAccessor>(), index);
+        using var connection = scope.ServiceProvider.GetRequiredService<DbDataSource>().CreateConnection();
+        Assert.IsInstanceOfType(connection, connectionType);
+    }
+
+    [TestMethod]
+    [DataRow("Oracle")]
+    [DataRow("99")]
+    public void Start_UnknownDatabaseProvider_Fails(string provider)
+    {
+        using var server = new TestServer().With("Database:Provider", provider);
+
+        Assert.ThrowsExactly<InvalidOperationException>(() => server.CreateClient());
+    }
+
+    [TestMethod]
+    public void Limits_NotConfigured_AreOnByDefault()
+    {
+        using var server = new TestServer();
+
+        var limits = server.Services.GetRequiredService<UploadLimits>();
+
+        Assert.AreEqual(new UploadLimits(1_073_741_824, 10_737_418_240), limits);
+    }
+
+    [TestMethod]
+    [DataRow("Authentication:Authority", "")]
+    [DataRow("Authentication:Authority", "not an address")]
+    [DataRow("Authentication:Audience", "")]
+    [DataRow("ConnectionStrings:FreeHold", "")]
+    [DataRow("Storage:RootPath", "")]
+    [DataRow("Storage:MaxFileBytes", "0")]
+    [DataRow("Storage:MaxUserBytes", "-1")]
+    public void Start_InvalidSetting_Fails(string setting, string value)
+    {
+        using var server = new TestServer().With(setting, value);
+
+        Assert.ThrowsExactly<OptionsValidationException>(() => server.CreateClient());
+    }
+
+    [TestMethod]
+    [DataRow("Production")]
+    [DataRow("Development")]
+    public void Endpoints_ExceptHealthAndDescription_RequireSignIn(string environment)
+    {
+        using var server = new TestServer { Environment = environment };
+
+        var open = server.Services.GetRequiredService<EndpointDataSource>().Endpoints
+            .Where(e => e.Metadata.GetMetadata<IAuthorizeData>() is null
+                || e.Metadata.GetMetadata<IAllowAnonymous>() is not null)
+            .Select(e => ((RouteEndpoint)e).RoutePattern.RawText)
+            .Order();
+
+        string[] expected = environment == "Development"
+            ? ["/alive", "/health", "/openapi/{documentName}.json"]
+            : ["/health"];
+        Assert.AreSequenceEqual(expected, open);
+    }
+
+    [TestMethod]
+    public async Task OpenApi_InDevelopment_DescribesUploadAndSignIn()
+    {
+        using var server = new TestServer { Environment = "Development" };
+        using var client = server.CreateClient();
+
+        using var document = JsonDocument.Parse(
+            await client.GetStringAsync("/openapi/v1.json", TestContext.CancellationToken));
+
+        var upload = document.RootElement.GetProperty("paths").GetProperty("/api/v1/files/{id}").GetProperty("put");
+        Assert.AreEqual(
+            "binary",
+            upload.GetProperty("requestBody").GetProperty("content").GetProperty("application/octet-stream")
+                .GetProperty("schema").GetProperty("format").GetString());
+        Assert.AreSequenceEqual(
+            new[] { "Content-Digest", "Content-Disposition", "id" },
+            upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
+        Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);
+    }
+
+    [TestMethod]
+    public async Task OpenApi_InProduction_IsNotServed()
+    {
+        using var server = new TestServer();
+        using var client = server.CreateClient();
+
+        using var response = await client.GetAsync("/openapi/v1.json", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.NotFound, response.StatusCode);
+    }
+}

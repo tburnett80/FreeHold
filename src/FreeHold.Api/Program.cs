@@ -1,13 +1,13 @@
+using FreeHold.Api.Setup;
+
 var builder = WebApplication.CreateBuilder(args);
 
 builder.AddServiceDefaults();
-builder.Services.AddControllers();
+builder.AddFreeHold();
 
 var app = builder.Build();
 
-app.UseAuthorization();
-
+app.UseFreeHold();
 app.MapDefaultEndpoints();
-app.MapControllers();
 
 app.Run();

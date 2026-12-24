@@ -1,0 +1,48 @@
+{
+  "realm": "freehold",
+  "enabled": true,
+  "sslRequired": "none",
+  "clients": [
+    {
+      "clientId": "freehold-app",
+      "name": "FreeHold app (local development and tests only)",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": ["freehold://signin"],
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "protocolMappers": [
+        {
+          "name": "freehold-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "freehold-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "other-app",
+      "name": "An app whose tokens FreeHold must reject",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true
+    }
+  ],
+  "users": [
+    {
+      "username": "test-user",
+      "enabled": true,
+      "firstName": "Test",
+      "lastName": "User",
+      "email": "test-user@example.test",
+      "emailVerified": true,
+      "credentials": [{ "type": "password", "value": "local-test-only", "temporary": false }]
+    }
+  ]
+}
