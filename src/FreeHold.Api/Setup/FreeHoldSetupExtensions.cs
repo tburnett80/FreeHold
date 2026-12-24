@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Data.Common;
+using FreeHold.Api.Controllers;
 using FreeHold.Api.Http;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Accessors.Disk;
@@ -62,11 +63,14 @@ public static class FreeHoldSetupExtensions
         {
             options.AddDocumentTransformer(ApiDescription.AddSignInAsync);
             options.AddOperationTransformer(ApiDescription.AddUploadBodyAsync);
+            options.AddOperationTransformer(ApiDescription.RemoveSignInWhenOpenAsync);
         });
     }
 
     private static void AddFreeHoldSignIn(this WebApplicationBuilder builder, SignInOptions signIn)
     {
+        builder.Services.AddSingleton(new ConnectionDetails(signIn.Authority, signIn.ClientId));
+
         builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(bearer =>
         {
             bearer.Authority = signIn.Authority;

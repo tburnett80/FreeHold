@@ -42,6 +42,7 @@
       "lastName": "User",
       "email": "test-user@example.test",
       "emailVerified": true,
+      "realmRoles": ["offline_access"],
       "credentials": [{ "type": "password", "value": "local-test-only", "temporary": false }]
     }
   ]

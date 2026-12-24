@@ -14,6 +14,10 @@ public sealed class SignInOptions
     /// <summary>The audience a token must be issued for.</summary>
     [Required]
     public string Audience { get; set; } = "";
+
+    /// <summary>The client the mobile apps sign in as at the provider. The server tells it to them.</summary>
+    [Required]
+    public string ClientId { get; set; } = "";
 }
 
 public enum DatabaseProvider

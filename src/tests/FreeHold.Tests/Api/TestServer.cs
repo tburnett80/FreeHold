@@ -23,6 +23,7 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 {
     public const string Issuer = "https://issuer.test/realms/freehold";
     public const string Audience = "freehold-api";
+    public const string ClientId = "freehold-app";
 
     private static readonly RsaSecurityKey SigningKey = new(RSA.Create(2048)) { KeyId = "test" };
 
@@ -90,6 +91,7 @@ internal sealed class TestServer : WebApplicationFactory<Program>
         builder.UseEnvironment(Environment);
         builder.UseSetting("Authentication:Authority", Authority ?? Issuer);
         builder.UseSetting("Authentication:Audience", Audience);
+        builder.UseSetting("Authentication:ClientId", ClientId);
         builder.UseSetting("ConnectionStrings:FreeHold", DatabaseConnection ?? "Host=database.invalid");
         builder.UseSetting("Storage:RootPath", StorageRoot);
         builder.UseSetting("Storage:MinFreeBytes", 0.ToString(CultureInfo.InvariantCulture));
