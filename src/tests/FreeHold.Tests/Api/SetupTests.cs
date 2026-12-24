@@ -66,6 +66,7 @@ public sealed class SetupTests
     [DataRow("Authentication:Authority", "")]
     [DataRow("Authentication:Authority", "not an address")]
     [DataRow("Authentication:Audience", "")]
+    [DataRow("Authentication:ClientId", "")]
     [DataRow("ConnectionStrings:FreeHold", "")]
     [DataRow("Storage:RootPath", "")]
     [DataRow("Storage:MaxFileBytes", "0")]
@@ -80,7 +81,7 @@ public sealed class SetupTests
     [TestMethod]
     [DataRow("Production")]
     [DataRow("Development")]
-    public void Endpoints_ExceptHealthAndDescription_RequireSignIn(string environment)
+    public void Endpoints_ExceptHealthConnectionAndDescription_RequireSignIn(string environment)
     {
         using var server = new TestServer { Environment = environment };
 
@@ -91,8 +92,8 @@ public sealed class SetupTests
             .Order();
 
         string[] expected = environment == "Development"
-            ? ["/alive", "/health", "/openapi/{documentName}.json"]
-            : ["/health"];
+            ? ["/alive", "/health", "/openapi/{documentName}.json", "api/v1/connection"]
+            : ["/health", "api/v1/connection"];
         Assert.AreSequenceEqual(expected, open);
     }
 
@@ -114,6 +115,19 @@ public sealed class SetupTests
             new[] { "Content-Digest", "Content-Disposition", "id" },
             upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
         Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);
+    }
+
+    [TestMethod]
+    public async Task OpenApi_Connection_NeedsNoSignIn()
+    {
+        using var server = new TestServer { Environment = "Development" };
+        using var client = server.CreateClient();
+
+        using var document = JsonDocument.Parse(
+            await client.GetStringAsync("/openapi/v1.json", TestContext.CancellationToken));
+
+        var get = document.RootElement.GetProperty("paths").GetProperty("/api/v1/connection").GetProperty("get");
+        Assert.AreEqual(0, get.GetProperty("security").GetArrayLength());
     }
 
     [TestMethod]

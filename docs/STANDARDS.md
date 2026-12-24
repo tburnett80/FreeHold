@@ -47,7 +47,7 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 - Clients authenticate with an external OpenID Connect provider. The server validates tokens and never stores passwords.
 - Use standard OIDC only, so any compliant provider works. No provider-specific code.
-- Every endpoint except health requires a valid token.
+- Every endpoint requires a valid token, except health and `GET /api/v1/connection`, which tells an app where to sign in.
 - Users can reach only their own data.
 - A user is identified by the token's issuer and subject together.
 
@@ -73,6 +73,7 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 - Add a container there with the first code that uses it, not before.
 - Metrics and traces are sent only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Aspire sets it to its local dashboard.
 - Aspire starts Keycloak with the test realm in `dev/keycloak/`, and PostgreSQL from the image `freehold-postgres:local`. The database's data stays in the volume `freehold-dev-database`; remove that volume after changing the tables.
+- To connect a phone on the same network, set `FREEHOLD_LAN_ADDRESS` to this computer's IPv4 address when starting Aspire. The API (port 5191) and Keycloak (port 8081) then listen on that address instead of `localhost`, over plain HTTP, so use it only on a network you trust. A user who signs in at a different address counts as a different user, because the token's issuer changes.
 - The API description is at `/openapi/v1.json`, in development only.
 - Aspire's dashboard telemetry is turned off in its launch settings.
 

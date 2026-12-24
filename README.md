@@ -9,6 +9,7 @@ Set these as environment variables on the container.
 |---|---|---|
 | `Authentication__Authority` | Address of your OpenID Connect provider (HTTPS) | required |
 | `Authentication__Audience` | Audience that access tokens must be issued for | required |
+| `Authentication__ClientId` | Client that the mobile apps sign in as at your provider. The server tells it to them | required |
 | `ConnectionStrings__FreeHold` | Database connection string | required |
 | `Database__Provider` | `PostgreSql` or `SqlServer` | `PostgreSql` |
 | `Storage__RootPath` | Folder for file content. Mount a volume here | `/data` |
