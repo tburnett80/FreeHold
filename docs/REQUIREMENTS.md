@@ -50,7 +50,7 @@ Android may support more than iPhone. Each app supports what its platform permit
 ## Users and storage
 
 - **R21.** Anyone who can sign in through the server's identity provider may request access. The admin approves or declines.
-- **R22.** Users have a storage limit by default. The admin can change it per user or for everyone, or turn it off.
+- **R22.** Users have a storage limit by default: 10 GB in total and 1 GB per file. The admin can change it per user or for everyone, or turn it off.
 - **R23.** When the disk or a user's limit is full, new uploads stop and the user and admin are told. Nothing is deleted to make room.
 - **R24.** Removing a user blocks access at once. Their data is kept for a set time, then deleted.
 
@@ -90,6 +90,5 @@ Not part of the first release.
 ## Open questions
 
 1. How is the first admin chosen, and can there be more than one?
-2. What is the default storage limit?
-3. How long is a removed user's data kept before it is deleted?
-4. Will the server ever create files for a user? If so, it could encrypt them with the user's public key.
+2. How long is a removed user's data kept before it is deleted?
+3. Will the server ever create files for a user? If so, it could encrypt them with the user's public key.

@@ -33,8 +33,11 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 ## Data
 
-- Metadata (users, devices, file index) lives in a database behind a vendor-neutral Accessor contract (see `ARCHITECTURE.md`). PostgreSQL is the first implementation; every supported database has integration tests.
-- Schema changes go through versioned migrations committed to the repository. An upgrade must not lose data.
+- Metadata (users, devices, file index) lives in a database behind a vendor-neutral Accessor contract (see `ARCHITECTURE.md`). PostgreSQL is the main one and SQL Server is also supported. The same integration tests run on both.
+- Accessors use ADO.NET and map rows to DTOs themselves. No ORM.
+- The server never creates or changes the schema. `../database/` holds the shared schema and data scripts, and an image per database that applies them. Change a script there together with the SQL that depends on it. An upgrade must not lose data.
+- Use standard (ANSI) SQL in scripts and Accessors, even where a vendor feature is shorter or faster. Each database still has its own Accessor classes (see `ARCHITECTURE.md`), which use vendor SQL only where the standard has no answer, such as locking a row.
+- The server's database account can only read and add rows, and lock a user's row. It cannot delete or change tables.
 - File content lives in a mounted volume, not in the database.
 - Contacts and calendar entries are stored as database records.
 
@@ -46,6 +49,7 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 - Use standard OIDC only, so any compliant provider works. No provider-specific code.
 - Every endpoint except health requires a valid token.
 - Users can reach only their own data.
+- A user is identified by the token's issuer and subject together.
 
 ### Encryption
 
@@ -68,15 +72,18 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 - Start the server with Aspire (`src/FreeHold.AppHost`).
 - Add a container there with the first code that uses it, not before.
 - Metrics and traces are sent only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Aspire sets it to its local dashboard.
+- Aspire starts Keycloak with the test realm in `dev/keycloak/`, and PostgreSQL from the image `freehold-postgres:local`. The database's data stays in the volume `freehold-dev-database`; remove that volume after changing the tables.
+- The API description is at `/openapi/v1.json`, in development only.
 - Aspire's dashboard telemetry is turned off in its launch settings.
 
 ## Docker
 
-- Multi-stage build: SDK image to build, chiseled ASP.NET runtime image to run.
+- Multi-stage build: SDK image to build, chiseled ASP.NET runtime image to run. It must be the `extra` variant, because the SQL Server driver needs its language data.
 - Run as a non-root user.
-- Configure through environment variables. No secrets in the image or the repository.
+- Configure through environment variables (see `README.md`). The server does not start when a required one is missing. No secrets in the image or the repository.
 - All persistent data goes in mounted volumes. Replacing the container must lose nothing.
 - Expose an HTTP health endpoint. The image has no shell or `curl`, so checks come from outside the container.
+- The server only names the images it needs. It never builds them, in code, tests, scripts or Aspire. As in a deployment, they are expected to be available.
 - `docker build` must work from a clean checkout with no local setup.
 
 ## Testing

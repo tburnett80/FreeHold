@@ -1,0 +1,388 @@
+using System.Security.Cryptography;
+using FreeHold.Core.Accessors;
+using FreeHold.Core.Managers;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+
+namespace FreeHold.Tests.Managers;
+
+[TestClass]
+[TestCategory("Unit")]
+public sealed class FileManagerTests
+{
+    private const long UserId = 7;
+    private const long MaxFileBytes = 100;
+    private const long MaxUserBytes = 1000;
+
+    private static readonly UserIdentity Caller = new("https://issuer.test", "subject-1");
+    private static readonly DateTimeOffset Now = new(2030, 1, 2, 3, 4, 5, TimeSpan.Zero);
+    private static readonly byte[] Bytes = [1, 2, 3, 4];
+
+    private readonly Mock<IUserAccessor> _users = new();
+    private readonly Mock<IFileIndexAccessor> _index = new();
+    private readonly Mock<IFileContentAccessor> _contents = new();
+    private readonly Mock<TimeProvider> _time = new();
+    private readonly FileManager _manager;
+
+    public FileManagerTests()
+    {
+        _time.Setup(t => t.GetUtcNow()).Returns(Now);
+        SetUser(new UserRecord(UserId, null));
+        SetStaged(Bytes.Length, SHA256.HashData(Bytes));
+        SetAdd(AddFileOutcome.Added);
+        _manager = new FileManager(
+            _users.Object,
+            _index.Object,
+            _contents.Object,
+            new UploadLimits(MaxFileBytes, MaxUserBytes),
+            _time.Object,
+            NullLogger<FileManager>.Instance);
+    }
+
+    public required TestContext TestContext { get; set; }
+
+    [TestMethod]
+    public async Task UploadAsync_NewFile_StoresContentBeforeAddingItToTheIndex()
+    {
+        var order = new List<string>();
+        FileRecord? added = null;
+        _contents.Setup(c => c.CommitAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .Callback(() => order.Add("commit")).Returns(Task.CompletedTask);
+        _index.Setup(i => i.AddAsync(
+                UserId, It.IsAny<FileRecord>(), MaxUserBytes, It.IsAny<CancellationToken>()))
+            .Callback((long _, FileRecord file, long _, CancellationToken _) =>
+            {
+                order.Add("add");
+                added = file;
+            })
+            .ReturnsAsync(AddFileOutcome.Added);
+        var request = Request();
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Created, result.Outcome);
+        Assert.AreEqual(
+            new StoredFile(request.FileId, "a.jpg", "image/jpeg", Bytes.Length, request.Sha256, Now), result.File);
+        Assert.AreSequenceEqual(new[] { "commit", "add" }, order);
+        Assert.IsNotNull(added);
+        Assert.AreNotEqual(request.FileId, added.StorageKey);
+        _contents.Verify(c => c.CommitAsync(added.StorageKey, It.IsAny<CancellationToken>()), Times.Once);
+        VerifyDeleted(Times.Never());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_FileOverLimit_IsRefusedWithoutTouchingStorage()
+    {
+        var result = await _manager.UploadAsync(
+            Request() with { Length = MaxFileBytes + 1 }, TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.FileTooLarge, LimitBytes: MaxFileBytes), result);
+        VerifyNothingStaged();
+    }
+
+    [TestMethod]
+    [DataRow(996L, UploadOutcome.Created)]
+    [DataRow(997L, UploadOutcome.UserLimitReached)]
+    [DataRow(5000L, UploadOutcome.UserLimitReached)]
+    public async Task UploadAsync_ByUsedSpace_AllowsExactlyUpToTheLimit(long used, UploadOutcome expected)
+    {
+        _index.Setup(i => i.GetUsedBytesAsync(UserId, It.IsAny<CancellationToken>())).ReturnsAsync(used);
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(expected, result.Outcome);
+        if (expected == UploadOutcome.UserLimitReached)
+        {
+            Assert.AreEqual(MaxUserBytes, result.LimitBytes);
+            VerifyNothingStaged();
+        }
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_UserHasOwnLimit_UsesItInsteadOfTheDefault()
+    {
+        SetUser(new UserRecord(UserId, 3));
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.UserLimitReached, LimitBytes: 3), result);
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_LimitReachedByAnotherUploadMeanwhile_RemovesTheContent()
+    {
+        SetAdd(AddFileOutcome.LimitReached);
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.UserLimitReached, LimitBytes: MaxUserBytes), result);
+        VerifyDeleted(Times.Once());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_SameFileAgain_ReturnsTheStoredFile()
+    {
+        var request = Request();
+        SetFound(Record(request.FileId, Bytes));
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.AlreadyStored, result.Outcome);
+        Assert.AreEqual(request.FileId, result.File?.Id);
+        VerifyNothingStaged();
+    }
+
+    [TestMethod]
+    [DataRow(new byte[] { 9, 9, 9, 9 })]
+    [DataRow(new byte[] { 1, 2, 3 })]
+    public async Task UploadAsync_IdHasDifferentContent_ReturnsConflict(byte[] stored)
+    {
+        var request = Request();
+        SetFound(Record(request.FileId, stored));
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.Conflict), result);
+        VerifyNothingStaged();
+    }
+
+    [TestMethod]
+    [DataRow(new byte[] { 1, 2, 3, 4 }, UploadOutcome.AlreadyStored)]
+    [DataRow(new byte[] { 9, 9, 9, 9 }, UploadOutcome.Conflict)]
+    [DataRow(null, UploadOutcome.Conflict)]
+    public async Task UploadAsync_SameIdFinishedFirstElsewhere_RemovesOwnContent(
+        byte[]? winner, UploadOutcome expected)
+    {
+        var request = Request();
+        SetAdd(AddFileOutcome.IdAlreadyUsed);
+        _index.SetupSequence(i => i.FindAsync(UserId, request.FileId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((FileRecord?)null)
+            .ReturnsAsync(winner is null ? null : Record(request.FileId, winner));
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(expected, result.Outcome);
+        VerifyDeleted(Times.Once());
+    }
+
+    [TestMethod]
+    [DataRow(3, true)]
+    [DataRow(4, false)]
+    public async Task UploadAsync_ReceivedContentDiffers_RemovesItAndReportsMismatch(int length, bool sameHash)
+    {
+        SetStaged(length, sameHash ? SHA256.HashData(Bytes) : SHA256.HashData([0]));
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.ContentMismatch), result);
+        VerifyDeleted(Times.Once());
+        VerifyNothingAdded();
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_StorageFull_RemovesTheContentAndReportsIt()
+    {
+        SetStageFailure(new StorageFullException());
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(new UploadResult(UploadOutcome.ServerStorageFull), result);
+        VerifyDeleted(Times.Once());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_ClientDisconnects_RemovesTheContentAndRethrows()
+    {
+        SetStageFailure(new IOException("connection reset"));
+
+        await Assert.ThrowsExactlyAsync<IOException>(
+            () => _manager.UploadAsync(Request(), TestContext.CancellationToken));
+
+        VerifyDeleted(Times.Once());
+        VerifyNothingAdded();
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_CleanupFails_StillReportsTheOriginalResult()
+    {
+        SetStaged(Bytes.Length, SHA256.HashData([0]));
+        _contents.Setup(c => c.DeleteAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("busy"));
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.ContentMismatch, result.Outcome);
+    }
+
+    [TestMethod]
+    [DataRow(false, 1)]
+    [DataRow(true, 0)]
+    public async Task UploadAsync_IndexFails_RemovesContentOnlyWhenConfirmedUnused(bool inUse, int deletes)
+    {
+        SetAddFailure();
+        _index.Setup(i => i.IsContentInUseAsync(UserId, It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(inUse);
+
+        await Assert.ThrowsExactlyAsync<DataStoreException>(
+            () => _manager.UploadAsync(Request(), TestContext.CancellationToken));
+
+        VerifyDeleted(Times.Exactly(deletes));
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_IndexFailsAndCannotConfirm_KeepsTheContent()
+    {
+        SetAddFailure();
+        _index.Setup(i => i.IsContentInUseAsync(UserId, It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new DataStoreException("down", new TimeoutException()));
+
+        await Assert.ThrowsExactlyAsync<DataStoreException>(
+            () => _manager.UploadAsync(Request(), TestContext.CancellationToken));
+
+        VerifyDeleted(Times.Never());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_ClientLeavesAfterContentIsStored_StillAddsTheFile()
+    {
+        using var client = new CancellationTokenSource();
+        _contents.Setup(c => c.CommitAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .Callback(client.Cancel).Returns(Task.CompletedTask);
+
+        var result = await _manager.UploadAsync(Request(), client.Token);
+
+        Assert.AreEqual(UploadOutcome.Created, result.Outcome);
+        _index.Verify(i => i.AddAsync(UserId, It.IsAny<FileRecord>(), MaxUserBytes, CancellationToken.None));
+    }
+
+    [TestMethod]
+    [DataRow(2, false)]
+    [DataRow(3, true)]
+    public async Task ListAsync_ByNumberOfFiles_SaysWhetherThereIsMore(int available, bool more)
+    {
+        var files = Enumerable.Range(0, available).Select(_ => Record(Guid.NewGuid(), Bytes)).ToList();
+        _index.Setup(i => i.ListAsync(UserId, null, 3, It.IsAny<CancellationToken>())).ReturnsAsync(files);
+
+        var page = await _manager.ListAsync(Caller, null, 2, TestContext.CancellationToken);
+
+        Assert.IsNotNull(page);
+        Assert.AreSequenceEqual(files.Take(2).Select(f => f.PublicId), page.Files.Select(f => f.Id));
+        Assert.AreEqual(more ? files[1].PublicId : null, page.Next);
+    }
+
+    [TestMethod]
+    public async Task ListAsync_AfterOwnFile_ContinuesFromIt()
+    {
+        var after = Record(Guid.NewGuid(), Bytes);
+        SetFound(after);
+        _index.Setup(i => i.ListAsync(UserId, after.PublicId, 3, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+
+        var page = await _manager.ListAsync(Caller, after.PublicId, 2, TestContext.CancellationToken);
+
+        Assert.IsNotNull(page);
+        Assert.IsEmpty(page.Files);
+        Assert.IsNull(page.Next);
+    }
+
+    [TestMethod]
+    public async Task ListAsync_AfterUnknownFile_ReturnsNull()
+    {
+        Assert.IsNull(await _manager.ListAsync(Caller, Guid.NewGuid(), 2, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ListAsync_NewUser_HasNoFilesAndIsNotCreated(bool withAfter)
+    {
+        SetUser(null);
+
+        var page = await _manager.ListAsync(
+            Caller, withAfter ? Guid.NewGuid() : null, 2, TestContext.CancellationToken);
+
+        Assert.AreEqual(withAfter, page is null);
+        Assert.IsEmpty(page?.Files ?? []);
+        _users.Verify(
+            u => u.GetOrCreateAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [TestMethod]
+    public async Task DownloadAsync_OwnFile_ReturnsItsContent()
+    {
+        var file = Record(Guid.NewGuid(), Bytes);
+        SetFound(file);
+        using var content = new MemoryStream(Bytes);
+        _contents.Setup(c => c.OpenAsync(file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(content);
+
+        var download = await _manager.DownloadAsync(Caller, file.PublicId, TestContext.CancellationToken);
+
+        Assert.AreSame(content, download?.Content);
+        Assert.AreEqual(file.PublicId, download?.File.Id);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task DownloadAsync_NoSuchFileForThisUser_ReturnsNull(bool knownUser)
+    {
+        SetUser(knownUser ? new UserRecord(UserId, null) : null);
+
+        Assert.IsNull(await _manager.DownloadAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+        _contents.Verify(c => c.OpenAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    private static UploadRequest Request() =>
+        new(Caller, Guid.NewGuid(), "a.jpg", "image/jpeg", Bytes.Length, SHA256.HashData(Bytes), Stream.Null);
+
+    private static FileRecord Record(Guid id, byte[] content) =>
+        new(id, Guid.NewGuid(), "a.jpg", "image/jpeg", content.Length, SHA256.HashData(content), Now);
+
+    private void SetUser(UserRecord? user)
+    {
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(user);
+        if (user is not null)
+        {
+            _users.Setup(u => u.GetOrCreateAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(user);
+        }
+    }
+
+    private void SetFound(FileRecord file) =>
+        _index.Setup(i => i.FindAsync(UserId, file.PublicId, It.IsAny<CancellationToken>())).ReturnsAsync(file);
+
+    private void SetStaged(long length, byte[] sha256) =>
+        SetupStage().ReturnsAsync(new StagedContent(length, sha256));
+
+    private void SetStageFailure(Exception exception) => SetupStage().ThrowsAsync(exception);
+
+    private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<StagedContent>> SetupStage() =>
+        _contents.Setup(c => c.StageAsync(
+            It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(), It.IsAny<CancellationToken>()));
+
+    private void SetAdd(AddFileOutcome outcome) => SetupAdd().ReturnsAsync(outcome);
+
+    private void SetAddFailure() =>
+        SetupAdd().ThrowsAsync(new DataStoreException("lost connection", new TimeoutException()));
+
+    private Moq.Language.Flow.ISetup<IFileIndexAccessor, Task<AddFileOutcome>> SetupAdd() =>
+        _index.Setup(i => i.AddAsync(
+            It.IsAny<long>(), It.IsAny<FileRecord>(), It.IsAny<long>(), It.IsAny<CancellationToken>()));
+
+    // Cleanup must not be stopped by the client leaving, hence no cancellation.
+    private void VerifyDeleted(Times times) =>
+        _contents.Verify(c => c.DeleteAsync(It.IsAny<Guid>(), CancellationToken.None), times);
+
+    private void VerifyNothingStaged() =>
+        _contents.Verify(
+            c => c.StageAsync(
+                It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+
+    private void VerifyNothingAdded() =>
+        _index.Verify(
+            i => i.AddAsync(
+                It.IsAny<long>(), It.IsAny<FileRecord>(), It.IsAny<long>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+}

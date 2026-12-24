@@ -1,0 +1,129 @@
+using System.ComponentModel.DataAnnotations;
+using System.Data.Common;
+using FreeHold.Api.Http;
+using FreeHold.Core.Accessors;
+using FreeHold.Core.Accessors.Disk;
+using FreeHold.Core.Accessors.Postgres;
+using FreeHold.Core.Accessors.SqlServer;
+using FreeHold.Core.Managers;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.Options;
+using Npgsql;
+
+namespace FreeHold.Api.Setup;
+
+/// <summary>Registers and wires everything the server needs. The test project keeps its own version in step.</summary>
+public static class FreeHoldSetupExtensions
+{
+    public static WebApplicationBuilder AddFreeHold(this WebApplicationBuilder builder)
+    {
+        // Bind the whole configuration first, then let it decide what is registered.
+        var signIn = builder.Configuration.BindValidated<SignInOptions>(SignInOptions.Section);
+        var storage = builder.Configuration.BindValidated<StorageOptions>(StorageOptions.Section);
+        var database = builder.Configuration.BindValidated<DatabaseOptions>(
+            DatabaseOptions.Section,
+            options => options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name) ?? "");
+
+        builder.AddFreeHoldHttp();
+        builder.AddFreeHoldSignIn(signIn);
+        builder.Services.AddFreeHoldStorage(storage);
+        builder.Services.AddFreeHoldDatabase(database);
+
+        builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddScoped<IFileManager, FileManager>();
+
+        return builder;
+    }
+
+    public static WebApplication UseFreeHold(this WebApplication app)
+    {
+        app.UseExceptionHandler(new ExceptionHandlerOptions { StatusCodeSelector = ErrorStatusCodes.Select });
+        app.UseStatusCodePages();
+        app.UseAuthentication();
+        app.UseAuthorization();
+
+        if (app.Environment.IsDevelopment())
+        {
+            app.MapOpenApi().AllowAnonymous();
+        }
+
+        app.MapControllers().RequireAuthorization();
+
+        return app;
+    }
+
+    private static void AddFreeHoldHttp(this WebApplicationBuilder builder)
+    {
+        builder.Services.AddControllers();
+        builder.Services.AddProblemDetails();
+        builder.Services.AddOpenApi(options =>
+        {
+            options.AddDocumentTransformer(ApiDescription.AddSignInAsync);
+            options.AddOperationTransformer(ApiDescription.AddUploadBodyAsync);
+        });
+    }
+
+    private static void AddFreeHoldSignIn(this WebApplicationBuilder builder, SignInOptions signIn)
+    {
+        builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme).AddJwtBearer(bearer =>
+        {
+            bearer.Authority = signIn.Authority;
+            bearer.Audience = signIn.Audience;
+            bearer.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+
+            // Keep the standard claim names, such as "sub".
+            bearer.MapInboundClaims = false;
+        });
+
+        // A user is known by issuer and subject, so a token without either is no use.
+        builder.Services.AddAuthorizationBuilder()
+            .SetDefaultPolicy(new AuthorizationPolicyBuilder()
+                .RequireAuthenticatedUser()
+                .RequireClaim(UserIdentityExtensions.IssuerClaim)
+                .RequireClaim(UserIdentityExtensions.SubjectClaim)
+                .Build());
+    }
+
+    private static void AddFreeHoldStorage(this IServiceCollection services, StorageOptions storage)
+    {
+        services.AddSingleton(new UploadLimits(storage.MaxFileBytes, storage.MaxUserBytes));
+        services.AddSingleton(new DiskStorageSettings(storage.RootPath, storage.MinFreeBytes));
+        services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
+    }
+
+    // The server only uses the database. Its tables are created separately (see docs/STANDARDS.md).
+    private static void AddFreeHoldDatabase(this IServiceCollection services, DatabaseOptions database)
+    {
+        switch (database.Provider)
+        {
+            case DatabaseProvider.PostgreSql:
+                services.AddSingleton<DbDataSource>(_ => NpgsqlDataSource.Create(database.ConnectionString));
+                services.AddSingleton<IUserAccessor, PostgresUserAccessor>();
+                services.AddSingleton<IFileIndexAccessor, PostgresFileIndexAccessor>();
+                break;
+            case DatabaseProvider.SqlServer:
+                services.AddSingleton(_ => SqlClientFactory.Instance.CreateDataSource(database.ConnectionString));
+                services.AddSingleton<IUserAccessor, SqlServerUserAccessor>();
+                services.AddSingleton<IFileIndexAccessor, SqlServerFileIndexAccessor>();
+                break;
+            default:
+                throw new InvalidOperationException($"Unknown database provider: {database.Provider}.");
+        }
+    }
+
+    /// <summary>Reads a settings model and stops the server from starting when it is not valid.</summary>
+    private static T BindValidated<T>(this IConfiguration configuration, string section, Action<T>? complete = null)
+        where T : class, new()
+    {
+        var options = configuration.GetSection(section).Get<T>() ?? new T();
+        complete?.Invoke(options);
+
+        var errors = new List<ValidationResult>();
+        return Validator.TryValidateObject(options, new ValidationContext(options), errors, validateAllProperties: true)
+            ? options
+            : throw new OptionsValidationException(
+                section, typeof(T), errors.Select(error => error.ErrorMessage ?? "A setting is not valid."));
+    }
+}

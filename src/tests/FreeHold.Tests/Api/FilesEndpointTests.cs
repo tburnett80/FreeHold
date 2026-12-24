@@ -1,0 +1,402 @@
+using System.Collections.Concurrent;
+using System.Globalization;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using FreeHold.Api.Http;
+using FreeHold.Core.Accessors;
+using Moq;
+
+namespace FreeHold.Tests.Api;
+
+[TestClass]
+[TestCategory("Integration")]
+public sealed class FilesEndpointTests : IDisposable
+{
+    private readonly TestServer _server = new TestServer()
+        .With("Storage:MaxFileBytes", "500000")
+        .With("Storage:MaxUserBytes", "1000000");
+
+    // What the mocked database was asked to keep, by user and id
+    private readonly ConcurrentDictionary<(long User, Guid Id), FileRecord> _files = new();
+
+    public FilesEndpointTests()
+    {
+        SetUser("subject-1", 1);
+        SetUser("subject-2", 2);
+        _server.Index.Setup(i => i.FindAsync(It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long user, Guid id, CancellationToken _) => _files.GetValueOrDefault((user, id)));
+        _server.Index.Setup(i => i.AddAsync(
+                It.IsAny<long>(), It.IsAny<FileRecord>(), It.IsAny<long>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long user, FileRecord file, long _, CancellationToken _) =>
+                _files.TryAdd((user, file.PublicId), file) ? AddFileOutcome.Added : AddFileOutcome.IdAlreadyUsed);
+        _server.Index.Setup(i => i.ListAsync(
+                It.IsAny<long>(), It.IsAny<Guid?>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long user, Guid? _, int _, CancellationToken _) =>
+                [.. _files.Where(f => f.Key.User == user).Select(f => f.Value)]);
+    }
+
+    public required TestContext TestContext { get; set; }
+
+    public void Dispose() => _server.Dispose();
+
+    [TestMethod]
+    public async Task Upload_ThenListAndDownload_ReturnsIdenticalFile()
+    {
+        const string name = "Zoë's vidéo 🎬.mov";
+        var bytes = RandomNumberGenerator.GetBytes(400_000);
+        var id = Guid.NewGuid();
+        using var client = Client();
+
+        using var upload = await UploadAsync(client, id, bytes, name, "video/quicktime");
+        using var list = await client.GetAsync("/api/v1/files", TestContext.CancellationToken);
+        using var download = await client.GetAsync($"/api/v1/files/{id}", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.Created, upload.StatusCode);
+        var listed = (await ReadJsonAsync(list)).GetProperty("files")[0];
+        Assert.AreEqual(id, listed.GetProperty("id").GetGuid());
+        Assert.AreEqual(name, listed.GetProperty("name").GetString());
+        Assert.AreSequenceEqual(SHA256.HashData(bytes), listed.GetProperty("sha256").GetBytesFromBase64());
+        Assert.IsFalse(listed.TryGetProperty("storageKey", out _));
+
+        Assert.AreEqual(HttpStatusCode.OK, download.StatusCode);
+        Assert.AreSequenceEqual(bytes, await download.Content.ReadAsByteArrayAsync(TestContext.CancellationToken));
+        Assert.AreEqual("video/quicktime", download.Content.Headers.ContentType?.MediaType);
+        Assert.AreEqual(name, download.Content.Headers.ContentDisposition?.FileNameStar);
+        Assert.AreEqual(bytes.Length, download.Content.Headers.ContentLength);
+        Assert.AreEqual(
+            ContentDigest.Format(SHA256.HashData(bytes)),
+            download.Headers.Concat(download.Content.Headers).Single(h => h.Key == "Content-Digest").Value.Single());
+    }
+
+    [TestMethod]
+    public async Task Upload_EmptyFile_IsStored()
+    {
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), []);
+
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Upload_Repeated_IsStoredOnce()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+
+        using var first = await UploadAsync(client, id, [1, 2, 3]);
+        using var second = await UploadAsync(client, id, [1, 2, 3]);
+
+        Assert.AreEqual(HttpStatusCode.Created, first.StatusCode);
+        Assert.AreEqual(HttpStatusCode.OK, second.StatusCode);
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task Upload_SameIdDifferentContent_KeepsTheOriginal()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+
+        using var first = await UploadAsync(client, id, [1, 2, 3]);
+        using var second = await UploadAsync(client, id, [4, 5, 6]);
+
+        await AssertRefusedAsync(second, HttpStatusCode.Conflict, "id_in_use");
+        Assert.AreSequenceEqual(
+            new byte[] { 1, 2, 3 },
+            await client.GetByteArrayAsync($"/api/v1/files/{id}", TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task Upload_SameIdAtTheSameTime_StoresOneAndLeavesNothingBehind()
+    {
+        var id = Guid.NewGuid();
+        var bytes = RandomNumberGenerator.GetBytes(100_000);
+        using var client = Client();
+
+        var responses = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => UploadAsync(client, id, bytes)));
+
+        Assert.AreEqual(1, responses.Count(r => r.StatusCode == HttpStatusCode.Created));
+        Assert.AreEqual(7, responses.Count(r => r.StatusCode == HttpStatusCode.OK));
+        Assert.HasCount(1, StoredFiles());
+        foreach (var response in responses)
+        {
+            response.Dispose();
+        }
+    }
+
+    [TestMethod]
+    public async Task Upload_WrongChecksum_IsRefusedAndRemoved()
+    {
+        using var client = Client();
+
+        using var response = await UploadAsync(
+            client, Guid.NewGuid(), [1, 2, 3], digest: ContentDigest.Format(new byte[32]));
+
+        await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "content_mismatch");
+        Assert.IsEmpty(StoredFiles());
+        Assert.IsEmpty(_files);
+    }
+
+    [TestMethod]
+    public async Task Upload_OverFileLimit_IsRefusedWithTheLimit()
+    {
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), new byte[500_001]);
+
+        var problem = await AssertRefusedAsync(
+            response, HttpStatusCode.RequestEntityTooLarge, "file_too_large");
+        Assert.AreEqual(500_000, problem.GetProperty("limitBytes").GetInt64());
+        Assert.IsEmpty(StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task Upload_OverUserLimit_IsRefusedWithTheLimit()
+    {
+        _server.Index.Setup(i => i.GetUsedBytesAsync(1, It.IsAny<CancellationToken>())).ReturnsAsync(999_998);
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), [1, 2, 3]);
+
+        var problem = await AssertRefusedAsync(
+            response, HttpStatusCode.InsufficientStorage, "user_limit_reached");
+        Assert.AreEqual(1_000_000, problem.GetProperty("limitBytes").GetInt64());
+    }
+
+    [TestMethod]
+    public async Task Upload_DiskAlmostFull_IsRefused()
+    {
+        _server.With("Storage:MinFreeBytes", long.MaxValue.ToString(CultureInfo.InvariantCulture));
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), [1, 2, 3]);
+
+        await AssertRefusedAsync(response, HttpStatusCode.InsufficientStorage, "server_storage_full");
+    }
+
+    [TestMethod]
+    [DataRow("nonsense", "attachment; filename=a", "text/plain", "invalid_digest")]
+    [DataRow(null, "attachment", "text/plain", "invalid_name")]
+    [DataRow(null, "attachment; filename=\"\"", "text/plain", "invalid_name")]
+    [DataRow(null, "attachment; filename*=UTF-8''a%00b", "text/plain", "invalid_name")]
+    [DataRow(null, ";;", "text/plain", "invalid_name")]
+    [DataRow(null, "attachment; filename=a", "not a type", "invalid_content_type")]
+    public async Task Upload_InvalidHeader_IsRefused(
+        string? digest, string disposition, string contentType, string code)
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], digest, disposition, contentType);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.BadRequest, code);
+    }
+
+    [TestMethod]
+    [DataRow(1024, HttpStatusCode.Created)]
+    [DataRow(1025, HttpStatusCode.BadRequest)]
+    public async Task Upload_LongName_IsLimited(int length, HttpStatusCode expected)
+    {
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), [1], new string('a', length));
+
+        Assert.AreEqual(expected, response.StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow("Content-Digest")]
+    [DataRow("Content-Disposition")]
+    public async Task Upload_MissingHeader_IsRefused(string header)
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a", "text/plain");
+        HttpHeaders headers = header == "Content-Digest" ? request.Headers : request.Content!.Headers;
+        Assert.IsTrue(headers.Remove(header));
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Upload_NoLength_IsRefused()
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a", "text/plain");
+        request.Content!.Headers.ContentLength = null;
+        request.Headers.TransferEncodingChunked = true;
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.LengthRequired, "length_required");
+    }
+
+    [TestMethod]
+    public async Task Upload_NameLooksLikeAPath_StaysInsideTheStorageFolder()
+    {
+        using var client = Client();
+
+        using var response = await UploadAsync(client, Guid.NewGuid(), [1], "../../escape.txt");
+
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        Assert.HasCount(1, StoredFiles());
+        Assert.DoesNotContain("escape", StoredFiles()[0]);
+    }
+
+    [TestMethod]
+    public async Task Upload_NoContentType_IsStoredAsBinary()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+
+        using var response = await UploadAsync(client, id, [1], contentType: null);
+
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        Assert.AreEqual("application/octet-stream", _files[(1, id)].ContentType);
+    }
+
+    [TestMethod]
+    public async Task Upload_ConnectionCutOff_LeavesNothingBehind()
+    {
+        _server.UseKestrel(0);
+        _server.StartServer();
+        var address = _server.ClientOptions.BaseAddress;
+        using (var connection = new TcpClient())
+        {
+            await connection.ConnectAsync(address.Host, address.Port, TestContext.CancellationToken);
+            var head = $"PUT /api/v1/files/{Guid.NewGuid()} HTTP/1.1\r\n"
+                + $"Host: {address.Authority}\r\n"
+                + $"Authorization: Bearer {TestServer.CreateToken()}\r\n"
+                + "Content-Disposition: attachment; filename=a\r\n"
+                + $"Content-Digest: {ContentDigest.Format(new byte[32])}\r\n"
+                + "Content-Length: 400000\r\n\r\npartial";
+            await connection.GetStream().WriteAsync(Encoding.ASCII.GetBytes(head), TestContext.CancellationToken);
+            await WaitUntilAsync(() => StoredFiles().Length == 1);
+        }
+
+        await WaitUntilAsync(() => StoredFiles().Length == 0);
+        Assert.IsEmpty(_files);
+    }
+
+    [TestMethod]
+    public async Task Download_AnotherUsersFile_IsNotFound()
+    {
+        var id = Guid.NewGuid();
+        using var owner = Client();
+        using var other = Client("subject-2");
+        using var upload = await UploadAsync(owner, id, [1, 2, 3]);
+
+        using var response = await other.GetAsync($"/api/v1/files/{id}", TestContext.CancellationToken);
+        using var list = await other.GetAsync("/api/v1/files", TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.NotFound, "file_not_found");
+        Assert.AreEqual(0, (await ReadJsonAsync(list)).GetProperty("files").GetArrayLength());
+    }
+
+    [TestMethod]
+    [DataRow("limit=0")]
+    [DataRow("limit=501")]
+    [DataRow("after=nonsense")]
+    [DataRow("after=6f0d3f0e-0000-4000-8000-000000000000")]
+    public async Task List_InvalidPaging_IsRefused(string query)
+    {
+        using var client = Client();
+
+        using var response = await client.GetAsync($"/api/v1/files?{query}", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow(true, HttpStatusCode.ServiceUnavailable)]
+    [DataRow(false, HttpStatusCode.InternalServerError)]
+    public async Task List_UnexpectedError_HidesTheDetails(bool database, HttpStatusCode expected)
+    {
+        Exception failure = database
+            ? new DataStoreException("secret detail", new TimeoutException())
+            : new InvalidOperationException("secret detail");
+        _server.Users.Setup(u => u.FindAsync(
+            It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(failure);
+        using var client = Client();
+
+        using var response = await client.GetAsync("/api/v1/files", TestContext.CancellationToken);
+
+        Assert.AreEqual(expected, response.StatusCode);
+        Assert.AreEqual("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        Assert.DoesNotContain(
+            "secret detail", await response.Content.ReadAsStringAsync(TestContext.CancellationToken));
+    }
+
+    private HttpClient Client(string subject = "subject-1") => _server.CreateClient(TestServer.CreateToken(subject));
+
+    private void SetUser(string subject, long id)
+    {
+        var user = new UserRecord(id, null);
+        _server.Users.Setup(u => u.FindAsync(TestServer.Issuer, subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(user);
+        _server.Users.Setup(u => u.GetOrCreateAsync(TestServer.Issuer, subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(user);
+    }
+
+    private async Task<HttpResponseMessage> UploadAsync(
+        HttpClient client,
+        Guid id,
+        byte[] bytes,
+        string name = "a.txt",
+        string? contentType = "text/plain",
+        string? digest = null)
+    {
+        var disposition = $"attachment; filename*=UTF-8''{Uri.EscapeDataString(name)}";
+        using var request = UploadRequest(id, bytes, digest, disposition, contentType);
+        return await client.SendAsync(request, TestContext.CancellationToken);
+    }
+
+    private static HttpRequestMessage UploadRequest(
+        Guid id, byte[] bytes, string? digest, string disposition, string? contentType)
+    {
+        var content = new ByteArrayContent(bytes);
+        content.Headers.TryAddWithoutValidation("Content-Disposition", disposition);
+        if (contentType is not null)
+        {
+            content.Headers.TryAddWithoutValidation("Content-Type", contentType);
+        }
+
+        var request = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/files/{id}") { Content = content };
+        request.Headers.TryAddWithoutValidation(
+            "Content-Digest", digest ?? ContentDigest.Format(SHA256.HashData(bytes)));
+        return request;
+    }
+
+    private async Task<JsonElement> AssertRefusedAsync(
+        HttpResponseMessage response, HttpStatusCode status, string code)
+    {
+        Assert.AreEqual(status, response.StatusCode);
+        Assert.AreEqual("application/problem+json", response.Content.Headers.ContentType?.MediaType);
+        var problem = await ReadJsonAsync(response);
+        Assert.AreEqual(code, problem.GetProperty("code").GetString());
+        return problem;
+    }
+
+    private async Task<JsonElement> ReadJsonAsync(HttpResponseMessage response) =>
+        await response.Content.ReadFromJsonAsync<JsonElement>(TestContext.CancellationToken);
+
+    private string[] StoredFiles() =>
+        Directory.GetFiles(_server.StorageRoot, "*", SearchOption.AllDirectories);
+
+    private async Task WaitUntilAsync(Func<bool> condition)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(20));
+        while (!condition())
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+}

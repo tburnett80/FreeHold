@@ -1,6 +1,4 @@
 using System.Net;
-using Microsoft.AspNetCore.Hosting;
-using Microsoft.AspNetCore.Mvc.Testing;
 
 namespace FreeHold.Tests.Api;
 
@@ -34,9 +32,8 @@ public sealed class HealthEndpointTests
 
     private async Task<HttpResponseMessage> GetAsync(string environment, string path)
     {
-        using var factory = new WebApplicationFactory<Program>()
-            .WithWebHostBuilder(host => host.UseEnvironment(environment));
-        using var client = factory.CreateClient();
+        using var server = new TestServer { Environment = environment };
+        using var client = server.CreateClient();
 
         return await client.GetAsync(path, TestContext.CancellationToken);
     }

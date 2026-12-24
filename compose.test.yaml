@@ -1,0 +1,55 @@
+# Services the integration tests use. Start them before ./scripts/test.sh:
+#   docker compose -f compose.test.yaml up -d --wait
+#
+# The database image must already exist here. Nothing below builds or pulls it. To build it, see the README
+# in ../database/postgres or ../database/sqlserver.
+#
+# Test data only. The database is kept in memory, so restarting its container empties it and creates the tables again.
+name: freehold-test
+
+services:
+  postgres:
+    image: freehold-postgres:local
+    pull_policy: never
+    environment:
+      POSTGRES_PASSWORD: local-test-only
+      FREEHOLD_SERVER_PASSWORD: local-test-only
+    tmpfs: /var/lib/postgresql
+    ports:
+      - "127.0.0.1:15432:5432"
+
+  # Only for checking that everything also works on SQL Server. Add "--profile sqlserver" to start it.
+  # Uses the free Developer edition under Microsoft's licence terms: https://go.microsoft.com/fwlink/?LinkId=746388
+  sqlserver:
+    profiles: [sqlserver]
+    image: freehold-sqlserver:local
+    pull_policy: never
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_MEMORY_LIMIT_MB: "2048"
+      MSSQL_SA_PASSWORD: Local-test-only-1
+      FREEHOLD_SERVER_PASSWORD: Local-test-only-1
+    tmpfs: /var/opt/mssql:uid=10001,gid=10001
+    ports:
+      - "127.0.0.1:11433:1433"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: start-dev --import-realm
+    environment:
+      KC_HEALTH_ENABLED: "true"
+    volumes:
+      - ./dev/keycloak:/opt/keycloak/data/import:ro
+    ports:
+      - "127.0.0.1:18080:8080"
+    healthcheck:
+      # The image has no curl.
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && grep -q '\"UP\"' <&3"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+
+networks:
+  default:
+    name: freehold-test

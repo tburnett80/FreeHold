@@ -61,3 +61,6 @@ test-artifacts/
 
 # Claude Code settings and skills
 .claude/
+
+# Files stored by a local development server
+.data/
