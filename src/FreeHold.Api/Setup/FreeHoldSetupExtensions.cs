@@ -107,8 +107,11 @@ public static class FreeHoldSetupExtensions
         switch (database.Provider)
         {
             case DatabaseProvider.Sqlite:
-                services.AddHostedService(provider => new SqliteDatabaseStartup(
-                    database.ConnectionString, provider.GetRequiredService<ILogger<SqliteDatabaseStartup>>()));
+                services.AddSingleton<IDatabaseFileAccessor>(_ => new SqliteDatabaseAccessor(
+                    SqliteFactory.Instance,
+                    new SqliteConnectionStringBuilder(database.ConnectionString).DataSource,
+                    ReadSqliteSchema()));
+                services.AddHostedService<SqliteDatabaseStartup>();
                 services.AddSingleton(_ => CreateSqliteDataSource(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, SqliteUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, SqliteFileIndexAccessor>();
@@ -144,6 +147,14 @@ public static class FreeHoldSetupExtensions
             ? new SqliteConnectionStringBuilder { DataSource = Path.Combine(storage.RootPath, "freehold.db") }
                 .ConnectionString
             : "";
+
+    private static string ReadSqliteSchema()
+    {
+        using var script = new StreamReader(
+            typeof(FreeHoldSetupExtensions).Assembly.GetManifestResourceStream("sqlite-schema.sql")
+            ?? throw new InvalidOperationException("The server was built without its SQLite table script."));
+        return script.ReadToEnd();
+    }
 
     /// <summary>Reads a settings model and stops the server from starting when it is not valid.</summary>
     private static T BindValidated<T>(this IConfiguration configuration, string section, Action<T>? complete = null)
