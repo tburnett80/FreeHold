@@ -11,7 +11,13 @@
     <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" />
     <PackageReference Include="Microsoft.Data.SqlClient" />
+    <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Npgsql" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Run by the server to create a SQLite database that is missing. -->
+    <EmbeddedResource Include="Setup/sqlite-schema.sql" LogicalName="sqlite-schema.sql" />
   </ItemGroup>
 
   <PropertyGroup>

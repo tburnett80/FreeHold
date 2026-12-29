@@ -24,9 +24,13 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 - Server: sign-in, upload, list and download, with each user limited to their own data.
 - Limits on file size and on each user's total, on by default.
 - A PostgreSQL image that creates the tables, separate from the server.
+- SQLite as a supported database and the default, so a small server needs no database server. The server creates the database file when it is missing.
 - Anyone who can sign in may use the server; approval comes in phase 2.
 - App: the iPhone app, doing only this, installed on a real phone.
 - An API description the apps can build against.
+- CI that builds and tests the server and the app's core package on every change.
+- A published container image for the server, for x64 and 64-bit ARM. No database image is published, because users choose their database.
+- A Bash script that starts everything needed with Docker Compose from published images, without building anything.
 - First `age` trial: encrypt and decrypt a large video on an iPhone.
 
 **Covers:** the first part of R1, R5, R22 and R23.
@@ -38,9 +42,10 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 **Goal:** someone can run the server from a browser, without editing files or the database.
 
 - Admin web interface: access requests, storage limits, user removal, storage use and server health.
+- Admin users, as many as wanted, are named in the server's settings during setup. There is no default admin account or credentials.
 - Admin rights, checked by the server on every admin request.
 
-**Covers:** R21, R22, R24, R27, R28.
+**Covers:** R21, R22, R24, R27, R28, R29.
 
 **Done when:** an admin can approve a new person, set their limit and remove them using only the browser, and an ordinary user cannot do any of it.
 

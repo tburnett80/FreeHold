@@ -8,12 +8,15 @@ ENTRYPOINT ["dotnet", "FreeHold.Api.dll"]
 
 
 ### Build / SDK image that gets thrown away. 
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+# The build always runs on the machine's own platform. Its output is portable, so multi-platform builds need no emulation.
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
 WORKDIR /source
 
 # src/ holds the solution, build config and projects, so one COPY is enough.
 COPY src/ ./
-RUN dotnet publish FreeHold.Api -c Release -o /app
+# Stamped into the server's assemblies. CI passes the release number.
+ARG VERSION=0.0.0-local
+RUN dotnet publish FreeHold.Api -c Release -o /app -p:UseAppHost=false -p:Version="$VERSION"
 RUN mkdir /data
 
 

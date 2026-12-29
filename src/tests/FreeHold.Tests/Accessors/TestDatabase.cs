@@ -2,8 +2,10 @@ using System.Data.Common;
 using FreeHold.Api.Setup;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Accessors.Postgres;
+using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
 using Npgsql;
 
 namespace FreeHold.Tests.Accessors;
@@ -28,25 +30,50 @@ internal static class TestDatabase
 
     public static DbDataSource CreateDataSource()
     {
-        DbProviderFactory driver = Provider == DatabaseProvider.SqlServer
-            ? SqlClientFactory.Instance
-            : NpgsqlFactory.Instance;
-        return driver.CreateDataSource(ConnectionString);
+        var connection = ConnectionString;
+        DbProviderFactory driver = Provider switch
+        {
+            DatabaseProvider.Sqlite => SqliteFactory.Instance,
+            DatabaseProvider.SqlServer => SqlClientFactory.Instance,
+            _ => NpgsqlFactory.Instance,
+        };
+
+        // As the server's setup does.
+        if (Provider == DatabaseProvider.Sqlite)
+        {
+            SqliteDatabaseFile.CreateIfMissing(connection);
+            connection = new SqliteConnectionStringBuilder(connection)
+            {
+                Mode = SqliteOpenMode.ReadWrite,
+                ForeignKeys = true,
+            }.ConnectionString;
+        }
+
+        return driver.CreateDataSource(connection);
     }
 
     /// <summary>Locks a user's row the way the accessor under test does.</summary>
-    public static string LockUserSql => Provider == DatabaseProvider.SqlServer
-        ? "SELECT id FROM users WITH (UPDLOCK, ROWLOCK) WHERE id = @user_id"
-        : "SELECT id FROM users WHERE id = @user_id FOR UPDATE";
+    public static string LockUserSql => Provider switch
+    {
+        // Beginning the transaction has already taken SQLite's write lock.
+        DatabaseProvider.Sqlite => "SELECT id FROM users WHERE id = @user_id",
+        DatabaseProvider.SqlServer => "SELECT id FROM users WITH (UPDLOCK, ROWLOCK) WHERE id = @user_id",
+        _ => "SELECT id FROM users WHERE id = @user_id FOR UPDATE",
+    };
 
-    public static IUserAccessor CreateUserAccessor(DbDataSource database) => Provider == DatabaseProvider.SqlServer
-        ? new SqlServerUserAccessor(database, TimeProvider.System)
-        : new PostgresUserAccessor(database, TimeProvider.System);
+    public static IUserAccessor CreateUserAccessor(DbDataSource database) => Provider switch
+    {
+        DatabaseProvider.Sqlite => new SqliteUserAccessor(database, TimeProvider.System),
+        DatabaseProvider.SqlServer => new SqlServerUserAccessor(database, TimeProvider.System),
+        _ => new PostgresUserAccessor(database, TimeProvider.System),
+    };
 
-    public static IFileIndexAccessor CreateFileIndexAccessor(DbDataSource database) =>
-        Provider == DatabaseProvider.SqlServer
-            ? new SqlServerFileIndexAccessor(database)
-            : new PostgresFileIndexAccessor(database);
+    public static IFileIndexAccessor CreateFileIndexAccessor(DbDataSource database) => Provider switch
+    {
+        DatabaseProvider.Sqlite => new SqliteFileIndexAccessor(database),
+        DatabaseProvider.SqlServer => new SqlServerFileIndexAccessor(database),
+        _ => new PostgresFileIndexAccessor(database),
+    };
 
     /// <summary>Whether the database refused a statement because the account lacks the right.</summary>
     public static bool IsPermissionDenied(DbException exception) => exception switch

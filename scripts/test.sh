@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs the tests in a .NET SDK container, the same way for developers and CI. See docs/TESTING.md.
 #
-#   ./scripts/test.sh          all tests, coverage and the coverage gate
+#   ./scripts/test.sh          all tests, coverage and the coverage gate, using PostgreSQL
+#   ./scripts/test.sh --sqlite      all tests, using SQLite instead of PostgreSQL, as CI runs them
 #   ./scripts/test.sh --unit   unit tests only, without the coverage gate
 #   ./scripts/test.sh --sqlserver   all tests, using SQL Server instead of PostgreSQL
 #
@@ -21,12 +22,17 @@ connection="Host=postgres;Database=freehold;Username=freehold_server;Password=lo
 case "${1:-}" in
     "") mode=all ;;
     --unit) mode=unit ;;
+    --sqlite)
+        mode=all
+        provider=Sqlite
+        connection="Data Source=/tmp/freehold-test.db"
+        ;;
     --sqlserver)
         mode=all
         provider=SqlServer
         connection="Server=sqlserver;Database=freehold;User Id=freehold_server;Password=Local-test-only-1;TrustServerCertificate=True"
         ;;
-    *) echo "Usage: ./scripts/test.sh [--unit | --sqlserver]" >&2; exit 2 ;;
+    *) echo "Usage: ./scripts/test.sh [--unit | --sqlite | --sqlserver]" >&2; exit 2 ;;
 esac
 
 # The repository is mounted read-only and copied, so a run only writes to test-artifacts.
@@ -34,13 +40,15 @@ mkdir -p test-artifacts
 
 # Join the network of compose.test.yaml when it is running.
 services=()
-if [ "$mode" = all ] && docker network inspect freehold-test >/dev/null 2>&1; then
-    services=(
-        --network freehold-test
-        -e FREEHOLD_TEST_KEYCLOAK=http://keycloak:8080
-        -e "FREEHOLD_TEST_DATABASE_PROVIDER=$provider"
-        -e "FREEHOLD_TEST_DATABASE=$connection"
-    )
+network=
+if [ "$mode" != unit ] && docker network inspect freehold-test >/dev/null 2>&1; then
+    network=yes
+    services=(--network freehold-test -e FREEHOLD_TEST_KEYCLOAK=http://keycloak:8080)
+fi
+
+# SQLite is a file that the tests create, so it needs no service.
+if [ "$mode" = all ] && { [ -n "$network" ] || [ "$provider" = Sqlite ]; }; then
+    services+=(-e "FREEHOLD_TEST_DATABASE_PROVIDER=$provider" -e "FREEHOLD_TEST_DATABASE=$connection")
 fi
 
 # The small tmpfs is for tests that fill a disk.

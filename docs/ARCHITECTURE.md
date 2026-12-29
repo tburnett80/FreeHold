@@ -30,7 +30,7 @@ dev/                          settings for local development and test containers
 scripts/                      Bash scripts; test.sh runs the tests in a container
 ```
 
-- The schema and data scripts live beside this repository, in `../database/`, with an image per database that applies them. The server never runs them.
+- The schema and data scripts for PostgreSQL and SQL Server live beside this repository, in `../database/`, with an image per database that applies them. The server never runs them. SQLite's table script is in `src/FreeHold.Api/Setup/`, and the server runs it to create a missing database.
 - Layers and Accessor implementations are separated by namespace inside `FreeHold.Core`, not by project (for example `FreeHold.Core.Accessors.Postgres`).
 - `FreeHold.Core` has no HTTP or ASP.NET Core dependencies. The API extracts what it needs from the request (user identity, headers, body stream) and passes it into the core as parameters.
 - `FreeHold.AppHost` is for local development only and is never deployed. Containers the server needs, such as a database or Redis, are added there.
@@ -69,7 +69,7 @@ scripts/                      Bash scripts; test.sh runs the tests in a containe
 
 - Every Manager, Engine and Accessor has an interface and is resolved through IoC.
 - Follow SOLID. To add support or make a risky change, write a new class that implements the contract and switch the registration.
-- Configuration drives the wiring. At startup it is bound to validated models first; the registrations are then built from those models, with the concrete classes the chosen settings need. `Database:Provider` chooses PostgreSQL (the default) or SQL Server.
+- Configuration drives the wiring. At startup it is bound to validated models first; the registrations are then built from those models, with the concrete classes the chosen settings need. `Database:Provider` chooses SQLite (the default), PostgreSQL or SQL Server.
 - Only the setup extensions look at such a setting. Nothing resolved from IoC checks which product is in use.
 - Extension methods do the registration and setup. They sit outside the three layers.
 

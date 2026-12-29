@@ -22,6 +22,7 @@ public sealed class SignInOptions
 
 public enum DatabaseProvider
 {
+    Sqlite,
     PostgreSql,
     SqlServer,
 }
@@ -30,9 +31,9 @@ public sealed class DatabaseOptions
 {
     public const string Section = "Database";
 
-    public DatabaseProvider Provider { get; set; } = DatabaseProvider.PostgreSql;
+    public DatabaseProvider Provider { get; set; } = DatabaseProvider.Sqlite;
 
-    /// <summary>The name of the connection string in configuration.</summary>
+    /// <summary>The name of the connection string in configuration. Only SQLite has a default.</summary>
     public const string Name = "FreeHold";
 
     [Required(ErrorMessage = $"ConnectionStrings:{Name} is not set.")]
