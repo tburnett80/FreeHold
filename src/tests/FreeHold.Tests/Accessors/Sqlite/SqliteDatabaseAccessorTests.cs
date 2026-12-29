@@ -1,11 +1,13 @@
-using FreeHold.Api.Setup;
+using FreeHold.Core.Accessors;
+using FreeHold.Tests.Api;
 using Microsoft.Data.Sqlite;
+using Microsoft.Extensions.DependencyInjection;
 
-namespace FreeHold.Tests.Api;
+namespace FreeHold.Tests.Accessors.Sqlite;
 
 [TestClass]
 [TestCategory("Integration")]
-public sealed class SqliteDatabaseFileTests : IDisposable
+public sealed class SqliteDatabaseAccessorTests : IDisposable
 {
     private readonly string _folder = Directory.CreateTempSubdirectory("freehold-sqlite-").FullName;
 
@@ -18,9 +20,9 @@ public sealed class SqliteDatabaseFileTests : IDisposable
     public void Dispose() => Directory.Delete(_folder, recursive: true);
 
     [TestMethod]
-    public void CreateIfMissing_NoFile_CreatesTheTablesInOneFile()
+    public async Task CreateIfMissingAsync_NoFile_CreatesTheTablesInOneFile()
     {
-        Assert.IsTrue(SqliteDatabaseFile.CreateIfMissing(ConnectionString));
+        Assert.IsTrue(await CreateAsync(ConnectionString));
 
         Assert.AreSequenceEqual(new[] { DatabasePath }, Directory.GetFiles(_folder));
         Assert.AreEqual("files,users", Query(
@@ -29,21 +31,24 @@ public sealed class SqliteDatabaseFileTests : IDisposable
     }
 
     [TestMethod]
-    public void CreateIfMissing_FileExists_LeavesItAsItIs()
+    public async Task CreateIfMissingAsync_FileExists_LeavesItAsItIs()
     {
         byte[] existing = [1, 2, 3];
         File.WriteAllBytes(DatabasePath, existing);
 
-        Assert.IsFalse(SqliteDatabaseFile.CreateIfMissing(ConnectionString));
+        Assert.IsFalse(await CreateAsync(ConnectionString));
 
         Assert.AreSequenceEqual(existing, File.ReadAllBytes(DatabasePath));
     }
 
     [TestMethod]
-    public async Task CreateIfMissing_ManyAtTheSameTime_CreatesOne()
+    public async Task CreateIfMissingAsync_ManyAtTheSameTime_CreatesOne()
     {
+        // One instance, as the server has: the lock belongs to it.
+        using var database = TestDatabase.CreateDatabaseAccessor(ConnectionString);
+
         var created = await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(
-            () => SqliteDatabaseFile.CreateIfMissing(ConnectionString), TestContext.CancellationToken)));
+            () => database.CreateIfMissingAsync(TestContext.CancellationToken), TestContext.CancellationToken)));
 
         Assert.AreEqual(1, created.Count(c => c));
         Assert.AreSequenceEqual(new[] { DatabasePath }, Directory.GetFiles(_folder));
@@ -52,12 +57,11 @@ public sealed class SqliteDatabaseFileTests : IDisposable
     [TestMethod]
     [DataRow("-wal")]
     [DataRow("-journal")]
-    public void CreateIfMissing_LogOfALostDatabase_IsKeptAndNothingIsCreated(string suffix)
+    public async Task CreateIfMissingAsync_LogOfALostDatabase_IsKeptAndNothingIsCreated(string suffix)
     {
         File.WriteAllText(DatabasePath + suffix, "changes");
 
-        Assert.ThrowsExactly<InvalidOperationException>(
-            () => SqliteDatabaseFile.CreateIfMissing(ConnectionString));
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => CreateAsync(ConnectionString));
 
         Assert.AreSequenceEqual(new[] { DatabasePath + suffix }, Directory.GetFiles(_folder));
     }
@@ -66,29 +70,39 @@ public sealed class SqliteDatabaseFileTests : IDisposable
     [DataRow("Data Source=freehold.db")]
     [DataRow("Data Source=:memory:")]
     [DataRow("")]
-    public void CreateIfMissing_NotAFullPath_Fails(string connectionString) =>
-        Assert.ThrowsExactly<InvalidOperationException>(
-            () => SqliteDatabaseFile.CreateIfMissing(connectionString));
+    public async Task CreateIfMissingAsync_NotAFullPath_Fails(string connectionString) =>
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(() => CreateAsync(connectionString));
 
     [TestMethod]
-    public void CreateIfMissing_FolderIsMissing_FailsWithoutCreatingIt()
+    public async Task CreateIfMissingAsync_FolderIsMissing_FailsWithoutCreatingIt()
     {
         var missing = Path.Combine(_folder, "not-mounted");
 
-        Assert.ThrowsExactly<SqliteException>(
-            () => SqliteDatabaseFile.CreateIfMissing($"Data Source={Path.Combine(missing, "freehold.db")}"));
+        var failure = await Assert.ThrowsExactlyAsync<DataStoreException>(
+            () => CreateAsync($"Data Source={Path.Combine(missing, "freehold.db")}"));
 
+        Assert.IsInstanceOfType<SqliteException>(failure.InnerException);
         Assert.IsFalse(Directory.Exists(missing));
     }
 
     [TestMethod]
-    public void Server_Starting_CreatesTheDatabase()
+    public void Server_Starting_CreatesTheDatabaseThroughOneSharedAccessor()
     {
         using var server = new TestServer { DatabaseConnection = ConnectionString };
 
         using var client = server.CreateClient();
 
         Assert.IsTrue(File.Exists(DatabasePath));
+        using var scope = server.Services.CreateScope();
+        Assert.AreSame(
+            server.Services.GetRequiredService<IDatabaseFileAccessor>(),
+            scope.ServiceProvider.GetRequiredService<IDatabaseFileAccessor>());
+    }
+
+    private async Task<bool> CreateAsync(string connectionString)
+    {
+        using var database = TestDatabase.CreateDatabaseAccessor(connectionString);
+        return await database.CreateIfMissingAsync(TestContext.CancellationToken);
     }
 
     private string? Query(string sql)

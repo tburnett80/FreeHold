@@ -28,6 +28,9 @@ internal static class TestDatabase
         Enum.Parse<DatabaseProvider>(
             Environment.GetEnvironmentVariable(ProviderVariable) ?? nameof(DatabaseProvider.PostgreSql));
 
+    public static bool IsSqliteAvailable =>
+        Environment.GetEnvironmentVariable(ConnectionVariable) is { Length: > 0 } && Provider == DatabaseProvider.Sqlite;
+
     public static DbDataSource CreateDataSource()
     {
         var connection = ConnectionString;
@@ -41,7 +44,6 @@ internal static class TestDatabase
         // As the server's setup does.
         if (Provider == DatabaseProvider.Sqlite)
         {
-            SqliteDatabaseFile.CreateIfMissing(connection);
             connection = new SqliteConnectionStringBuilder(connection)
             {
                 Mode = SqliteOpenMode.ReadWrite,
@@ -50,6 +52,17 @@ internal static class TestDatabase
         }
 
         return driver.CreateDataSource(connection);
+    }
+
+    /// <summary>A SQLite database accessor with the server's own table script.</summary>
+    public static SqliteDatabaseAccessor CreateDatabaseAccessor(string connectionString)
+    {
+        using var script = new StreamReader(
+            typeof(Program).Assembly.GetManifestResourceStream("sqlite-schema.sql")!);
+        return new SqliteDatabaseAccessor(
+            SqliteFactory.Instance,
+            new SqliteConnectionStringBuilder(connectionString).DataSource,
+            script.ReadToEnd());
     }
 
     /// <summary>Locks a user's row the way the accessor under test does.</summary>
