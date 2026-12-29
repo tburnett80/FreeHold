@@ -58,6 +58,8 @@ Android may support more than iPhone. Each app supports what its platform permit
 
 - **R27.** The server has a web interface where an admin runs it: approve or decline access requests, set storage limits, remove users, and see storage use and server health.
 - **R28.** The admin interface shows how much users store, never their files, file names, contacts or calendars. *(proposed)*
+- **R29.** Whoever sets up the server names the admin users in its settings, as many as they want. There is no default admin account and there are no default credentials.
+- **R30.** By the end of the project, setup can install the tables into a fresh, empty database that the user chose. FreeHold publishes no database image.
 
 ## Encryption and keys
 
@@ -89,6 +91,5 @@ Not part of the first release.
 
 ## Open questions
 
-1. How is the first admin chosen, and can there be more than one?
-2. How long is a removed user's data kept before it is deleted?
-3. Will the server ever create files for a user? If so, it could encrypt them with the user's public key.
+1. How long is a removed user's data kept before it is deleted?
+2. Will the server ever create files for a user? If so, it could encrypt them with the user's public key.

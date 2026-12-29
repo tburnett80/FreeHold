@@ -33,11 +33,11 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 ## Data
 
-- Metadata (users, devices, file index) lives in a database behind a vendor-neutral Accessor contract (see `ARCHITECTURE.md`). PostgreSQL is the main one and SQL Server is also supported. The same integration tests run on both.
+- Metadata (users, devices, file index) lives in a database behind a vendor-neutral Accessor contract (see `ARCHITECTURE.md`). SQLite is the default; PostgreSQL and SQL Server are also supported. The same integration tests run on each.
 - Accessors use ADO.NET and map rows to DTOs themselves. No ORM.
-- The server never creates or changes the schema. `../database/` holds the shared schema and data scripts, and an image per database that applies them. Change a script there together with the SQL that depends on it. An upgrade must not lose data.
+- The server never changes the schema of an existing database. It creates one only for SQLite, which has no database server to set up: when the file is missing, startup creates it from `src/FreeHold.Api/Setup/sqlite-schema.sql`. For the other databases, `../database/` holds the shared schema and data scripts, and an image per database that applies them. Change a script together with the SQL that depends on it, and keep the SQLite script and the shared one the same. An upgrade must not lose data.
 - Use standard (ANSI) SQL in scripts and Accessors, even where a vendor feature is shorter or faster. Each database still has its own Accessor classes (see `ARCHITECTURE.md`), which use vendor SQL only where the standard has no answer, such as locking a row.
-- The server's database account can only read and add rows, and lock a user's row. It cannot delete or change tables.
+- The server's database account can only read and add rows, and lock a user's row. It cannot delete or change tables. SQLite has no accounts, so there this is not enforced.
 - File content lives in a mounted volume, not in the database.
 - Contacts and calendar entries are stored as database records.
 

@@ -31,6 +31,11 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
     public string StorageRoot { get; } = Directory.CreateTempSubdirectory("freehold-test-").FullName;
 
+    private readonly string _databaseFolder = Directory.CreateTempSubdirectory("freehold-test-db-").FullName;
+
+    /// <summary>A SQLite database of this server's own, apart from the folder its files go to.</summary>
+    public string SqliteConnection => $"Data Source={Path.Combine(_databaseFolder, "freehold.db")}";
+
     public string Environment { get; init; } = "Production";
 
     /// <summary>Set to use a real identity provider instead of the local signing key.</summary>
@@ -42,6 +47,9 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
     /// <summary>Set to use the real database accessors. Nothing connects until they are used.</summary>
     public string? DatabaseConnection { get; init; }
+
+    /// <summary>Set to leave the connection string out, as someone relying on its default would.</summary>
+    public bool NoConnectionString { get; init; }
 
     public TestServer With(string setting, string value)
     {
@@ -92,7 +100,11 @@ internal sealed class TestServer : WebApplicationFactory<Program>
         builder.UseSetting("Authentication:Authority", Authority ?? Issuer);
         builder.UseSetting("Authentication:Audience", Audience);
         builder.UseSetting("Authentication:ClientId", ClientId);
-        builder.UseSetting("ConnectionStrings:FreeHold", DatabaseConnection ?? "Host=database.invalid");
+        if (!NoConnectionString)
+        {
+            builder.UseSetting("ConnectionStrings:FreeHold", DatabaseConnection ?? SqliteConnection);
+        }
+
         builder.UseSetting("Storage:RootPath", StorageRoot);
         builder.UseSetting("Storage:MinFreeBytes", 0.ToString(CultureInfo.InvariantCulture));
         foreach (var (setting, value) in _settings)
@@ -132,6 +144,11 @@ internal sealed class TestServer : WebApplicationFactory<Program>
         if (disposing && Directory.Exists(StorageRoot))
         {
             Directory.Delete(StorageRoot, recursive: true);
+        }
+
+        if (disposing && Directory.Exists(_databaseFolder))
+        {
+            Directory.Delete(_databaseFolder, recursive: true);
         }
     }
 }

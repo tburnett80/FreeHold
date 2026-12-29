@@ -3,11 +3,13 @@ using System.Net;
 using System.Text.Json;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Accessors.Postgres;
+using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Managers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Npgsql;
@@ -21,13 +23,25 @@ public sealed class SetupTests
     public required TestContext TestContext { get; set; }
 
     [TestMethod]
-    [DataRow(null, typeof(PostgresUserAccessor), typeof(PostgresFileIndexAccessor), typeof(NpgsqlConnection))]
+    [DataRow(null, typeof(SqliteUserAccessor), typeof(SqliteFileIndexAccessor), typeof(SqliteConnection))]
+    [DataRow("Sqlite", typeof(SqliteUserAccessor), typeof(SqliteFileIndexAccessor), typeof(SqliteConnection))]
     [DataRow("PostgreSql", typeof(PostgresUserAccessor), typeof(PostgresFileIndexAccessor), typeof(NpgsqlConnection))]
     [DataRow("SqlServer", typeof(SqlServerUserAccessor), typeof(SqlServerFileIndexAccessor), typeof(SqlConnection))]
     public void Services_ByDatabaseProvider_UseThatDatabasesClasses(
         string? provider, Type users, Type index, Type connectionType)
     {
-        using var server = new TestServer { DatabaseConnection = "Server=database.invalid" };
+        // Each driver accepts its own words in a connection string.
+        var connectionString = provider switch
+        {
+            "PostgreSql" => "Host=database.invalid",
+            "SqlServer" => "Server=database.invalid",
+            _ => null,
+        };
+        using var server = new TestServer { DatabaseConnection = connectionString ?? "" };
+        if (connectionString is null)
+        {
+            server.With("ConnectionStrings:FreeHold", server.SqliteConnection);
+        }
         if (provider is not null)
         {
             server.With("Database:Provider", provider);
@@ -40,6 +54,47 @@ public sealed class SetupTests
         Assert.IsInstanceOfType(scope.ServiceProvider.GetRequiredService<IFileIndexAccessor>(), index);
         using var connection = scope.ServiceProvider.GetRequiredService<DbDataSource>().CreateConnection();
         Assert.IsInstanceOfType(connection, connectionType);
+    }
+
+    [TestMethod]
+    public void Connections_ToSqlite_CheckReferencesAndNeverCreateTheFileThemselves()
+    {
+        using var server = new TestServer { DatabaseConnection = "" };
+        server.With("ConnectionStrings:FreeHold", server.SqliteConnection);
+
+        using var connection = server.Services.GetRequiredService<DbDataSource>().CreateConnection();
+
+        var settings = new SqliteConnectionStringBuilder(connection.ConnectionString);
+        Assert.AreEqual(SqliteOpenMode.ReadWrite, settings.Mode);
+        Assert.IsTrue(settings.ForeignKeys);
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("Sqlite")]
+    public void Start_SqliteWithoutAConnectionString_CreatesTheDatabaseBesideTheFiles(string? provider)
+    {
+        using var server = new TestServer { NoConnectionString = true };
+        if (provider is not null)
+        {
+            server.With("Database:Provider", provider);
+        }
+
+        using var client = server.CreateClient();
+
+        Assert.IsTrue(File.Exists(Path.Combine(server.StorageRoot, "freehold.db")));
+    }
+
+    [TestMethod]
+    [DataRow("PostgreSql")]
+    [DataRow("SqlServer")]
+    public void Start_OtherDatabaseWithoutAConnectionString_Fails(string provider)
+    {
+        using var server = new TestServer { NoConnectionString = true }.With("Database:Provider", provider);
+
+        var failure = Assert.ThrowsExactly<OptionsValidationException>(() => server.CreateClient());
+
+        Assert.Contains("ConnectionStrings:FreeHold is not set.", failure.Message);
     }
 
     [TestMethod]

@@ -17,6 +17,13 @@ git ls-files -z --cached --others --exclude-standard \
     | tar --create --null --files-from=- \
     | tar --extract --directory=/work
 
+# On 64-bit ARM, "dotnet test" fails after every test has passed: its check of the permissions on its own temporary
+# folder is broken there (https://github.com/microsoft/vstest/issues/16657). Skipping the check does not hide test
+# failures. Remove this once the .NET 10 SDK image has the fix.
+if [ "$(uname -m)" = aarch64 ]; then
+    export VSTEST_DISABLE_ARTIFACTS_DIRECTORY_VERIFICATION=1
+fi
+
 cd /work/src
 dotnet build -c Release
 

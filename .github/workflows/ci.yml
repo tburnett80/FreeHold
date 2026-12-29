@@ -1,0 +1,154 @@
+# Builds and tests the server on every change, on x64 and 64-bit ARM. From main and version tags (v1.2.3), it also
+# publishes the server image to GitHub's container registry. No database image is published.
+#
+# Versions come from the one-line Conventional Commits subjects since the last v tag. While the major number is 0, a
+# breaking change ("!") raises the middle number and anything else, "feat:" included, the last one. Each publish from
+# main is tagged in git, which is what the next version counts from. Push v1.0.0 by hand to leave 0.x.
+#
+# Uses only this repository. The database tests run on SQLite, whose tables the server creates; the tables for the
+# other databases are not in it.
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Runs on main take turns: two at once would work out the same version. Of those waiting, only the newest runs.
+concurrency:
+  group: ci-${{ github.ref == 'refs/heads/main' && 'main' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Work out the version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.label.outputs.version }}
+      is_tagged: ${{ steps.semver.outputs.is_tagged }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The version counts from the last tag.
+
+      # Pinned to a commit, so a moved tag cannot change what runs.
+      - id: semver
+        uses: PaulHatch/semantic-version@5ae1354e589c5a67345fb2c6e65b025ff676d7c7 # v6.0.7
+        with:
+          tag_prefix: v
+          major_pattern: '/^[a-z]+(\([A-Za-z0-9-]+\))?!:/'
+          minor_pattern: '/^feat(\([A-Za-z0-9-]+\))?:/'
+          bump_each_commit: false
+          search_commit_body: false
+          enable_prerelease_mode: true
+
+      - name: Label the build
+        id: label
+        env:
+          NEXT: ${{ steps.semver.outputs.version }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              version="${GITHUB_REF_NAME#v}"
+          elif [ -n "$PR" ]; then
+              version="$NEXT-pr.$PR"
+          elif [ "$GITHUB_REF" = refs/heads/main ]; then
+              version="$NEXT"
+          else
+              version="$NEXT-dev"
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "Version $version"
+
+  test:
+    name: Test (${{ matrix.runner }})
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The coverage check compares with earlier commits.
+
+      - name: Start the sign-in provider
+        run: docker compose -f compose.test.yaml up -d --wait keycloak
+
+      - name: Test
+        env:
+          BEFORE: ${{ github.event.before }}
+          PR_BASE: ${{ github.base_ref }}
+        run: |
+          # Coverage is measured on what this pull request or push changed.
+          if [ -n "$PR_BASE" ]; then
+              export COVERAGE_BASE="origin/$PR_BASE"
+          elif git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+              export COVERAGE_BASE="$BEFORE"
+          fi
+          ./scripts/test.sh --sqlite
+
+      - name: Build the server image
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: docker build --build-arg VERSION="$VERSION" -t freehold:local .
+
+  publish:
+    name: Publish the server image
+    needs: [version, test]
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Sign in to the registry
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      # main is published by version, as "latest" and by commit; a tag such as v1.2.3 as "1.2.3".
+      - name: Build and push for x64 and 64-bit ARM
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+              tags=(-t "$image:$VERSION")
+          else
+              tags=(-t "$image:$VERSION" -t "$image:latest" -t "$image:sha-${GITHUB_SHA::7}")
+          fi
+          docker buildx create --use
+          docker buildx build --platform linux/amd64,linux/arm64 --push "${tags[@]}" \
+              --build-arg VERSION="$VERSION" \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              .
+
+  # Only after the image is out, so a failed build leaves no tag. A tag made with this token starts no other run.
+  tag:
+    name: Tag the version
+    needs: [version, publish]
+    if: github.ref == 'refs/heads/main' && needs.version.outputs.is_tagged != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create the git tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$GITHUB_SHA"

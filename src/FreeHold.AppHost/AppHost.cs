@@ -31,6 +31,7 @@ var database = builder.AddContainer("database", "freehold-postgres", "local")
 
 builder.AddDotnetProject("api", "../FreeHold.Api/FreeHold.Api.csproj")
     .WithEndpoint("http", endpoint => endpoint.TargetHost = host)
+    .WithEnvironment("Database__Provider", "PostgreSql")
     .WithEnvironment(
         "ConnectionStrings__FreeHold",
         $"Host=localhost;Port=5433;Database=freehold;Username=freehold_server;Password={databasePassword}")

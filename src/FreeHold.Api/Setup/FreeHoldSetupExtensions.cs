@@ -5,11 +5,13 @@ using FreeHold.Api.Http;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Accessors.Disk;
 using FreeHold.Core.Accessors.Postgres;
+using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Managers;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Data.SqlClient;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Options;
 using Npgsql;
 
@@ -25,7 +27,8 @@ public static class FreeHoldSetupExtensions
         var storage = builder.Configuration.BindValidated<StorageOptions>(StorageOptions.Section);
         var database = builder.Configuration.BindValidated<DatabaseOptions>(
             DatabaseOptions.Section,
-            options => options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name) ?? "");
+            options => options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name)
+                ?? DefaultConnectionString(options.Provider, storage));
 
         builder.AddFreeHoldHttp();
         builder.AddFreeHoldSignIn(signIn);
@@ -97,11 +100,19 @@ public static class FreeHoldSetupExtensions
         services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
     }
 
-    // The server only uses the database. Its tables are created separately (see docs/STANDARDS.md).
+    // The server only uses the database; its tables are created separately. SQLite is the exception (see
+    // docs/STANDARDS.md).
     private static void AddFreeHoldDatabase(this IServiceCollection services, DatabaseOptions database)
     {
         switch (database.Provider)
         {
+            case DatabaseProvider.Sqlite:
+                services.AddHostedService(provider => new SqliteDatabaseStartup(
+                    database.ConnectionString, provider.GetRequiredService<ILogger<SqliteDatabaseStartup>>()));
+                services.AddSingleton(_ => CreateSqliteDataSource(database.ConnectionString));
+                services.AddSingleton<IUserAccessor, SqliteUserAccessor>();
+                services.AddSingleton<IFileIndexAccessor, SqliteFileIndexAccessor>();
+                break;
             case DatabaseProvider.PostgreSql:
                 services.AddSingleton<DbDataSource>(_ => NpgsqlDataSource.Create(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, PostgresUserAccessor>();
@@ -116,6 +127,23 @@ public static class FreeHoldSetupExtensions
                 throw new InvalidOperationException($"Unknown database provider: {database.Provider}.");
         }
     }
+
+    // Only startup creates the file. If it goes while the server runs, calls fail instead of leaving an empty file
+    // behind. SQLite only checks references between tables when asked to.
+    private static DbDataSource CreateSqliteDataSource(string connectionString) =>
+        SqliteFactory.Instance.CreateDataSource(new SqliteConnectionStringBuilder(connectionString)
+        {
+            Mode = SqliteOpenMode.ReadWrite,
+            ForeignKeys = true,
+        }.ConnectionString);
+
+    // SQLite is only a file, so it can go beside the stored files: /data/freehold.db in the server's image. The other
+    // databases are somewhere else, so their connection string has no default.
+    private static string DefaultConnectionString(DatabaseProvider provider, StorageOptions storage) =>
+        provider == DatabaseProvider.Sqlite
+            ? new SqliteConnectionStringBuilder { DataSource = Path.Combine(storage.RootPath, "freehold.db") }
+                .ConnectionString
+            : "";
 
     /// <summary>Reads a settings model and stops the server from starting when it is not valid.</summary>
     private static T BindValidated<T>(this IConfiguration configuration, string section, Action<T>? complete = null)

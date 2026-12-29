@@ -2,7 +2,7 @@
 
 Read when writing, running or reviewing tests.
 
-There is no CI pipeline yet. When there is, it runs `./scripts/test.sh` with `CI=true`.
+CI (`.github/workflows/ci.yml`) runs `./scripts/test.sh --sqlite` with `CI=true` on every pull request and every push to `main`, on x64 and 64-bit ARM. It uses only this repository, so it does not run the database tests on PostgreSQL or SQL Server. Run `./scripts/test.sh` yourself for PostgreSQL.
 
 ## Tools
 
@@ -49,13 +49,16 @@ Start the services first. They hold test data only:
 
 This uses the image `freehold-postgres:local` and fails if it does not exist. Build it first, as described in `../database/postgres/README.md`.
 
-PostgreSQL is used day to day. To check that everything also works on SQL Server, build `freehold-sqlserver:local` (see `../database/sqlserver/README.md`), start the services with `docker compose -f compose.test.yaml --profile sqlserver up -d --wait`, then run the tests with `--sqlserver`. This is done on occasion, when the developer asks for it. It is most useful after changing SQL, Accessors or the schema. It uses the free Developer edition under Microsoft's licence terms.
+The tests use PostgreSQL unless told otherwise. SQLite is the server's default database, so run them on it too, with `--sqlite`. It needs no database service or image: the tests create the file the way the server does. SQLite has no accounts, so the test of the server's rights checks nothing there.
+
+To check that everything also works on SQL Server, build `freehold-sqlserver:local` (see `../database/sqlserver/README.md`), start the services with `docker compose -f compose.test.yaml --profile sqlserver up -d --wait`, then run the tests with `--sqlserver`. This is done on occasion, when the developer asks for it. It is most useful after changing SQL, Accessors or the schema. It uses the free Developer edition under Microsoft's licence terms.
 
 The database is kept in memory. Restarting its container empties it and creates the tables again.
 
 | Command | Runs |
 |---|---|
 | `./scripts/test.sh` | all tests, coverage and the coverage gate |
+| `./scripts/test.sh --sqlite` | all tests, using SQLite instead of PostgreSQL, as CI runs them |
 | `./scripts/test.sh --unit` | unit tests only, without the coverage gate |
 | `./scripts/test.sh --sqlserver` | all tests, using SQL Server instead of PostgreSQL |
 
@@ -64,6 +67,7 @@ The database is kept in memory. Restarting its container empties it and creates 
 - It also gets a 1 MB disk, for the test that fills one.
 - The tests run in the full SDK image, which hides anything missing from the slimmer server image. After changing a driver or the Dockerfile, also try the server image itself.
 - The script has no architecture-specific parts, except that SQL Server only runs on x64. It uses the multi-architecture .NET SDK image, so it runs the same on x64 and 64-bit ARM (such as a Raspberry Pi).
+- On 64-bit ARM the script skips VSTest's check of its temporary folder, which is [broken there](https://github.com/microsoft/vstest/issues/16657) and fails runs whose tests all passed.
 - To test 64-bit ARM from an x64 machine, run `scripts/install-arm-emulation.sh` once (system-wide QEMU setup, not run automatically), then `DOCKER_DEFAULT_PLATFORM=linux/arm64 ./scripts/test.sh`. It is slow.
 - Without Docker, run `dotnet test --filter "TestCategory=Unit"`.
 - When a required service is unavailable, integration tests report as skipped (`Assert.Inconclusive`).
