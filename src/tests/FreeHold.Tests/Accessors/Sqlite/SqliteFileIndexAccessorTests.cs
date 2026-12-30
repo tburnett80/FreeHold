@@ -9,6 +9,8 @@ namespace FreeHold.Tests.Accessors.Sqlite;
 public sealed class SqliteFileIndexAccessorTests : FileIndexAccessorTests
 {
     // SQLite has no row locks; the transaction holds the lock, and this confirms the user inside it.
+    protected override string FolderPattern => "7/a_b%![x]/";
+
     protected override DbException MissingColumn => new FakeDbException("no such column: erased_at");
 
     protected override string LockClause => "FROM users WHERE id = @user_id";

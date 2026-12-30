@@ -16,7 +16,17 @@ public interface IFileManager
     Task<long> GetUploadOffsetAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);
 
     /// <summary>Lists files oldest first. Returns null when <paramref name="after"/> is not one of the user's files.</summary>
-    Task<FilePage?> ListAsync(UserIdentity user, Guid? after, int limit, CancellationToken cancellationToken = default);
+    /// <param name="folder">Only files directly in this folder, spelled as <see cref="ListFoldersAsync"/> gives it.
+    /// Null for all.</param>
+    Task<FilePage?> ListAsync(
+        UserIdentity user,
+        Guid? after,
+        int limit,
+        string? folder = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Every folder that holds one of the user's files, and the folders above those, in order.</summary>
+    Task<IReadOnlyList<string>> ListFoldersAsync(UserIdentity user, CancellationToken cancellationToken = default);
 
     /// <summary>Returns null when the user has no such file. The caller disposes the content stream.</summary>
     Task<FileDownload?> DownloadAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);

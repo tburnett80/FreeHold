@@ -1,3 +1,4 @@
+using System.Globalization;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Engines;
 using Microsoft.Extensions.Logging;
@@ -24,6 +25,16 @@ public sealed class FileManager(
         if (request.Length > limits.MaxFileBytes)
         {
             return new UploadResult(UploadOutcome.FileTooLarge, LimitBytes: limits.MaxFileBytes);
+        }
+
+        string? folder = null;
+        if (request.Folder is not null)
+        {
+            folder = paths.ReadFolder(request.Folder);
+            if (folder is null)
+            {
+                return new UploadResult(UploadOutcome.InvalidFolder);
+            }
         }
 
         var user = await users.GetOrCreateAsync(request.User.Issuer, request.User.Subject, cancellationToken);
@@ -53,7 +64,12 @@ public sealed class FileManager(
             request.TakenAt,
             GroupId: request.GroupId);
 
-        var place = paths.Place(user.Id, request.TakenAt, request.Name);
+        var place = paths.Place(user.Id, request.TakenAt, request.Name, folder);
+        if (!await contents.IsFolderUsableAsync(place.Folder, place.Chosen, cancellationToken))
+        {
+            return new UploadResult(UploadOutcome.FolderUnavailable);
+        }
+
         var (refused, path) = await StoreContentAsync(user.Id, request, file, place, cancellationToken);
         return refused ?? await AddToIndexAsync(user.Id, request, file with { Path = path }, userLimit);
     }
@@ -76,7 +92,11 @@ public sealed class FileManager(
     }
 
     public async Task<FilePage?> ListAsync(
-        UserIdentity user, Guid? after, int limit, CancellationToken cancellationToken = default)
+        UserIdentity user,
+        Guid? after,
+        int limit,
+        string? folder = null,
+        CancellationToken cancellationToken = default)
     {
         var record = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
         if (record is null)
@@ -90,8 +110,34 @@ public sealed class FileManager(
         }
 
         // One extra shows whether there is another page.
-        var files = await index.ListAsync(record.Id, after, limit + 1, cancellationToken);
+        var folderPath = folder is null
+            ? null
+            : string.Create(CultureInfo.InvariantCulture, $"{record.Id}/{folder}");
+        var files = await index.ListAsync(record.Id, after, limit + 1, folderPath, cancellationToken);
         return await ToPageAsync(files, limit, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<string>> ListFoldersAsync(
+        UserIdentity user, CancellationToken cancellationToken = default)
+    {
+        var record = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
+        if (record is null)
+        {
+            return [];
+        }
+
+        var folders = new SortedSet<string>(StringComparer.Ordinal);
+        foreach (var path in await index.ListPathsAsync(record.Id, cancellationToken))
+        {
+            // Stops at the first one already there, whose parents are too.
+            var folder = paths.FolderOf(path);
+            while (folder.Length > 0 && folders.Add(folder))
+            {
+                folder = folder[..Math.Max(folder.LastIndexOf('/'), 0)];
+            }
+        }
+
+        return [.. folders];
     }
 
     public async Task<FileDownload?> DownloadAsync(
@@ -274,9 +320,14 @@ public sealed class FileManager(
             }
 
             var path = await contents.CommitAsync(
-                file.StorageKey, place.Folder, place.FileName, cancellationToken);
+                file.StorageKey, place.Folder, place.FileName, place.Chosen, cancellationToken);
             stored = true;
             return (null, path);
+        }
+        catch (FolderUnavailableException)
+        {
+            // A file or link took the folder's place while the content arrived.
+            return (new UploadResult(UploadOutcome.FolderUnavailable), null);
         }
         catch (UploadStalledException)
         {
@@ -407,5 +458,6 @@ public sealed class FileManager(
             file.GroupId,
             file.DeletedAt,
             file.DeletedAt + retention.Period,
-            hasThumbnail);
+            hasThumbnail,
+            file.Path is null ? null : paths.FolderOf(file.Path));
 }

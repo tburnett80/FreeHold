@@ -132,10 +132,10 @@ public sealed class DatabaseIntegrationTests : IDisposable
         Assert.IsFalse(await _index.MarkDeletedAsync(user, first.PublicId, deletedAt, Token));
 
         Assert.AreSequenceEqual(
-            new[] { second.PublicId }, (await _index.ListAsync(user, null, 10, Token)).Select(f => f.PublicId));
+            new[] { second.PublicId }, (await _index.ListAsync(user, null, 10, cancellationToken: Token)).Select(f => f.PublicId));
         Assert.AreSequenceEqual(
             new[] { second.PublicId },
-            (await _index.ListAsync(user, first.PublicId, 10, Token)).Select(f => f.PublicId));
+            (await _index.ListAsync(user, first.PublicId, 10, cancellationToken: Token)).Select(f => f.PublicId));
         Assert.AreEqual(deletedAt, (await _index.FindAsync(user, first.PublicId, Token))?.DeletedAt);
         Assert.AreSequenceEqual(
             new[] { first.PublicId },
@@ -146,7 +146,7 @@ public sealed class DatabaseIntegrationTests : IDisposable
 
         Assert.IsFalse(await _index.RestoreAsync(other, first.PublicId, Token));
         Assert.IsTrue(await _index.RestoreAsync(user, first.PublicId, Token));
-        Assert.HasCount(2, await _index.ListAsync(user, null, 10, Token));
+        Assert.HasCount(2, await _index.ListAsync(user, null, 10, cancellationToken: Token));
 
         // Only what is in the bin can be erased.
         Assert.IsFalse(await _index.MarkErasedAsync(user, first.PublicId, deletedAt, Token));
@@ -221,8 +221,8 @@ public sealed class DatabaseIntegrationTests : IDisposable
         await _index.AddAsync(owner, file, 100, Token);
 
         Assert.IsNull(await _index.FindAsync(other, file.PublicId, Token));
-        Assert.IsEmpty(await _index.ListAsync(other, null, 10, Token));
-        Assert.IsEmpty(await _index.ListAsync(other, file.PublicId, 10, Token));
+        Assert.IsEmpty(await _index.ListAsync(other, null, 10, cancellationToken: Token));
+        Assert.IsEmpty(await _index.ListAsync(other, file.PublicId, 10, cancellationToken: Token));
         Assert.AreEqual(0, await _index.GetUsedBytesAsync(other, Token));
         Assert.IsFalse(await _index.IsContentInUseAsync(other, file.StorageKey, Token));
     }
@@ -254,9 +254,9 @@ public sealed class DatabaseIntegrationTests : IDisposable
             added.Add(file.PublicId);
         }
 
-        var first = await _index.ListAsync(user, null, 2, Token);
-        var second = await _index.ListAsync(user, first[^1].PublicId, 2, Token);
-        var third = await _index.ListAsync(user, second[^1].PublicId, 2, Token);
+        var first = await _index.ListAsync(user, null, 2, cancellationToken: Token);
+        var second = await _index.ListAsync(user, first[^1].PublicId, 2, cancellationToken: Token);
+        var third = await _index.ListAsync(user, second[^1].PublicId, 2, cancellationToken: Token);
 
         Assert.AreSequenceEqual(added, first.Concat(second).Concat(third).Select(f => f.PublicId));
         Assert.HasCount(1, third);
@@ -374,5 +374,53 @@ public sealed class DatabaseIntegrationTests : IDisposable
         }
 
         await command.ExecuteNonQueryAsync(Token);
+    }
+
+    [TestMethod]
+    [DataRow("Family")]
+    [DataRow("a 100%")]
+    [DataRow("a_b")]
+    [DataRow("[x]")]
+    [DataRow("wow!")]
+    [DataRow("Zo\u00EB's")]
+    public async Task Files_OfOneFolder_AreThoseDirectlyInItAndSpelledExactly(string folder)
+    {
+        var user = await NewUserAsync();
+        var path = $"{user}/{folder}";
+        var inside = new[] { NewFile(1) with { Path = $"{path}/1" }, NewFile(1) with { Path = $"{path}/2" } };
+        FileRecord[] outside =
+        [
+            NewFile(1) with { Path = $"{path}/deeper/3" },
+            NewFile(1) with { Path = $"{path}x/4" },
+            NewFile(1) with { Path = $"{user}/{folder.ToUpperInvariant()}/5" },
+            NewFile(1) with { Path = $"{user}/100 percent/6" },
+            NewFile(1) with { Path = $"{user}/aXb/7" },
+            NewFile(1) with { Path = $"{user}/x/8" },
+        ];
+        foreach (var file in inside.Concat(outside))
+        {
+            await _index.AddAsync(user, file, 100, Token);
+        }
+
+        var first = await _index.ListAsync(user, null, 1, path, Token);
+        var rest = await _index.ListAsync(user, first[0].PublicId, 10, path, Token);
+
+        Assert.AreSequenceEqual(inside.Select(f => f.PublicId), first.Concat(rest).Select(f => f.PublicId));
+    }
+
+    [TestMethod]
+    public async Task Paths_AreThoseOfTheUsersOwnFilesThatAreNotDeleted()
+    {
+        var user = await NewUserAsync();
+        var other = await NewUserAsync();
+        var kept = NewFile(1) with { Path = $"{user}/a/1" };
+        var binned = NewFile(1) with { Path = $"{user}/b/2" };
+        await _index.AddAsync(user, kept, 100, Token);
+        await _index.AddAsync(user, binned, 100, Token);
+        await _index.AddAsync(user, NewFile(1), 100, Token);
+        await _index.AddAsync(other, NewFile(1) with { Path = $"{other}/c/3" }, 100, Token);
+        await _index.MarkDeletedAsync(user, binned.PublicId, DateTimeOffset.UnixEpoch, Token);
+
+        Assert.AreSequenceEqual(new[] { kept.Path }, await _index.ListPathsAsync(user, Token));
     }
 }

@@ -32,6 +32,38 @@ public abstract class FileIndexAccessorTests
 
     protected abstract IFileIndexAccessor Create(DbDataSource database);
 
+    /// <summary>What this database is asked to match, for a folder with characters that could be wildcards.</summary>
+    protected abstract string FolderPattern { get; }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task ListAsync_OfAFolder_SendsItAsPlainText(bool withAfter)
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows(Row(File)));
+        Guid? after = withAfter ? Guid.NewGuid() : null;
+
+        var files = await Create(database)
+            .ListAsync(UserId, after, 5, "7/a_b%![x]", TestContext.CancellationToken);
+
+        Assert.AreEqual(File.PublicId, Assert.ContainsSingle(files).PublicId);
+        Assert.AreEqual(FolderPattern, database.Parameters[0]["folder"]);
+        Assert.AreEqual(after?.ToString(), database.Parameters[0].GetValueOrDefault("after"));
+        Assert.Contains("WHERE user_id = @user_id", database.Log[0]);
+        Assert.Contains("deleted_at IS NULL", database.Log[0]);
+    }
+
+    [TestMethod]
+    public async Task ListPathsAsync_ReturnsTheUsersPaths()
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows(["7/a/1"], ["7/b/2"]));
+
+        var paths = await Create(database).ListPathsAsync(UserId, TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(new[] { "7/a/1", "7/b/2" }, paths);
+        Assert.AreEqual(UserId, database.Parameters[0]["user_id"]);
+    }
+
     [TestMethod]
     public async Task FindAsync_KnownFile_MapsEveryColumn()
     {
@@ -90,7 +122,7 @@ public abstract class FileIndexAccessorTests
         Guid? after = withAfter ? Guid.NewGuid() : null;
 
         var files = await Create(database)
-            .ListAsync(UserId, after, 5, TestContext.CancellationToken);
+            .ListAsync(UserId, after, 5, cancellationToken: TestContext.CancellationToken);
 
         Assert.AreSequenceEqual(new[] { File.PublicId, second.PublicId }, files.Select(f => f.PublicId));
         Assert.AreEqual(5, database.Parameters[0]["limit"]);
@@ -316,8 +348,8 @@ public abstract class FileIndexAccessorTests
         var token = TestContext.CancellationToken;
 
         await accessor.FindAsync(UserId, File.PublicId, token);
-        await accessor.ListAsync(UserId, null, 1, token);
-        await accessor.ListAsync(UserId, File.PublicId, 1, token);
+        await accessor.ListAsync(UserId, null, 1, cancellationToken: token);
+        await accessor.ListAsync(UserId, File.PublicId, 1, cancellationToken: token);
         await accessor.GetUsedBytesAsync(UserId, token);
         await accessor.AddAsync(UserId, File, 100, token);
         await accessor.IsContentInUseAsync(UserId, File.StorageKey, token);

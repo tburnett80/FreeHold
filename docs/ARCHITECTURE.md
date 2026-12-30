@@ -112,13 +112,29 @@ An upload runs in this order, so a listed file always has its content:
 
 ## The library
 
-Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `Undated/` when the client gives no date, so they can be read straight from the disk.
+Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `Undated/` when the client gives no date, so they can be read straight from the disk. A user may instead choose a folder of their own (see below).
 
 - The client says when a photo was taken (`FreeHold-Taken-At`). The server never reads content to find out.
 - `LibraryPathEngine` makes names that Linux, Windows and macOS accept. The database keeps the name as sent.
 - A name that is taken, ignoring case, gets a number, such as `IMG_1 (2).HEIC`. One server process is assumed.
 - The path is stored with the file. Moving or renaming files by hand breaks downloads.
 - Files stored before the library have no path and stay in `content/`.
+
+### Chosen folders
+
+| Call | Effect |
+|---|---|
+| `PUT /api/v1/files/{id}` with `FreeHold-Folder` | keeps the file in that folder, such as `Family/Scans`, creating it if needed |
+| `GET /api/v1/files/folders` | lists every folder that holds a file, and those above them |
+| `GET /api/v1/files?folder=Family/Scans` | lists the files directly in one folder, spelled as the folder list gives it. Paged with `after` like the whole list |
+
+- The header is percent-encoded UTF-8, relative to the user's own folder. A continued upload sends it again.
+- A folder is checked, never rewritten: 400 `invalid_folder` for an empty part (also a leading or trailing `/`), a leading or trailing dot or space (also `.` and `..`), `<>:"\|?*` or a control character, a Windows device name, a part over 200 bytes, more than 10 parts or 500 characters.
+- A folder that differs from an existing one only in case or Unicode form is that one. New names are stored composed (NFC).
+- 409 `folder_unavailable` when a file has the name of a part, or a part is a link. A link at the user's own folder, set up by the server's owner, is allowed.
+- `2026/12` or `Undated` may be chosen: a folder is one folder, however its files got there. In a year's folder, a file named like a month gets `_` in front, so the month's folder can still be made.
+- A file already stored under the id stays where it is, whatever folder a repeat names. Files and folders are not moved or renamed.
+- Folders are listed from the database, so one whose files are all in the bin or erased is not shown.
 
 ## Thumbnails
 

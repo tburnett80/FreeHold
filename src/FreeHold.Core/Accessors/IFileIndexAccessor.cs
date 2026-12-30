@@ -12,8 +12,17 @@ public interface IFileIndexAccessor
     Task<FileRecord?> FindAsync(long userId, Guid publicId, CancellationToken cancellationToken = default);
 
     /// <summary>Lists files that are not deleted, in the order they were added, after the given file.</summary>
+    /// <param name="folderPath">Only files directly in this folder of the library, matched exactly. Null for
+    /// all.</param>
     Task<IReadOnlyList<FileRecord>> ListAsync(
-        long userId, Guid? afterPublicId, int limit, CancellationToken cancellationToken = default);
+        long userId,
+        Guid? afterPublicId,
+        int limit,
+        string? folderPath = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>The library paths of the user's files that are not deleted.</summary>
+    Task<IReadOnlyList<string>> ListPathsAsync(long userId, CancellationToken cancellationToken = default);
 
     /// <summary>Lists the files in the user's bin: deleted and not yet erased. Paged like <see cref="ListAsync"/>.</summary>
     Task<IReadOnlyList<FileRecord>> ListDeletedAsync(

@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
+using System.Text;
 
 namespace FreeHold.Core.Accessors.Disk;
 
@@ -153,22 +154,50 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         return Task.CompletedTask;
     }
 
-    public Task<string> CommitAsync(
-        Guid storageKey, string folder, string fileName, CancellationToken cancellationToken = default)
+    public Task<bool> IsFolderUsableAsync(
+        string folder, bool chosen, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
 
-        var directory = Path.GetDirectoryName(LibraryPath($"{folder}/{fileName}"))!;
+        try
+        {
+            ResolveFolder(folder, chosen);
+            return Task.FromResult(true);
+        }
+        catch (FolderUnavailableException)
+        {
+            return Task.FromResult(false);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // The system's message has the path, which holds the user's folder names.
+            throw new IOException($"Could not look up a folder ({exception.GetType().Name}).", exception.HResult);
+        }
+    }
+
+    public Task<string> CommitAsync(
+        Guid storageKey,
+        string folder,
+        string fileName,
+        bool chosen = false,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        // Refuses a path that leads out before the disk is looked at.
+        LibraryPath($"{folder}/{fileName}");
         try
         {
             lock (_naming)
             {
+                var actual = ResolveFolder(folder, chosen);
+                var directory = Path.GetDirectoryName(LibraryPath($"{actual}/{fileName}"))!;
                 Directory.CreateDirectory(directory);
                 var name = FreeName(directory, fileName);
 
                 // Without overwrite, so a file put there by something else meanwhile is not lost.
                 File.Move(StagedPath(storageKey), Path.Combine(directory, name), overwrite: false);
-                return Task.FromResult($"{folder}/{name}");
+                return Task.FromResult($"{actual}/{name}");
             }
         }
         catch (IOException exception) when (DiskFullErrors.Contains(exception.HResult))
@@ -178,6 +207,54 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
             throw Unnamed("store", storageKey, exception);
+        }
+    }
+
+    // Returns the folder as it is spelled on disk, so that one folder never gets a second spelling beside it.
+    private string ResolveFolder(string folder, bool chosen)
+    {
+        var directory = Path.Combine(_root, "library");
+        var parts = folder.Split('/');
+        for (var i = 0; i < parts.Length; i++)
+        {
+            var matches = Directory.Exists(directory)
+                ? Directory.EnumerateFileSystemEntries(directory)
+                    .Select(entry => Path.GetFileName(entry))
+                    .Where(entry => SameName(entry, parts[i]))
+                    .Order(StringComparer.Ordinal)
+                    .ToList()
+                : [];
+            if (matches.Count > 0)
+            {
+                parts[i] = matches.Contains(parts[i]) ? parts[i] : matches[0];
+                var found = new DirectoryInfo(Path.Combine(directory, parts[i]));
+
+                // The first part is the user's own folder, which the server's owner may have put elsewhere.
+                if (chosen && (File.Exists(found.FullName) || (i > 0 && found.LinkTarget is not null)))
+                {
+                    throw new FolderUnavailableException();
+                }
+            }
+
+            directory = Path.Combine(directory, parts[i]);
+        }
+
+        return string.Join('/', parts);
+    }
+
+    private static bool SameName(string one, string other) =>
+        string.Equals(Composed(one), Composed(other), StringComparison.OrdinalIgnoreCase);
+
+    // A name put on the disk by something else need not be valid text, which cannot be normalized.
+    private static string Composed(string name)
+    {
+        try
+        {
+            return name.Normalize(NormalizationForm.FormC);
+        }
+        catch (ArgumentException)
+        {
+            return name;
         }
     }
 

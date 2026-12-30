@@ -29,6 +29,25 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
         ORDER BY id {Limit}
         """;
 
+    // LIKE ignores the case of some letters here, so the path's start is compared as it is.
+    private const string InFolder =
+        "substr(path, 1, length(@folder)) = @folder AND instr(substr(path, length(@folder) + 1), '/') = 0";
+
+    private const string FirstFolderPageSql =
+        $"{SelectFiles} WHERE user_id = @user_id AND deleted_at IS NULL AND {InFolder} ORDER BY id {Limit}";
+
+    private const string NextFolderPageSql =
+        $"""
+        {SelectFiles}
+        WHERE user_id = @user_id
+          AND deleted_at IS NULL AND {InFolder}
+          AND id > (SELECT id FROM files WHERE user_id = @user_id AND public_id = @after)
+        ORDER BY id {Limit}
+        """;
+
+    private const string PathsSql =
+        "SELECT path FROM files WHERE user_id = @user_id AND deleted_at IS NULL AND path IS NOT NULL";
+
     private const string FirstDeletedSql =
         $"{SelectFiles} WHERE user_id = @user_id AND deleted_at IS NOT NULL AND erased_at IS NULL ORDER BY id {Limit}";
 
@@ -117,11 +136,44 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
     }
 
     public async Task<IReadOnlyList<FileRecord>> ListAsync(
-        long userId, Guid? afterPublicId, int limit, CancellationToken cancellationToken = default) =>
-        afterPublicId is { } after
-            ? await QueryAsync(
-                NextPageSql, cancellationToken, ("user_id", userId), ("limit", limit), ("after", ToText(after)))
-            : await QueryAsync(FirstPageSql, cancellationToken, ("user_id", userId), ("limit", limit));
+        long userId,
+        Guid? afterPublicId,
+        int limit,
+        string? folderPath = null,
+        CancellationToken cancellationToken = default)
+    {
+        var parameters = new List<(string Name, object Value)> { ("user_id", userId), ("limit", limit) };
+        if (afterPublicId is { } after)
+        {
+            parameters.Add(("after", ToText(after)));
+        }
+
+        if (folderPath is not null)
+        {
+            parameters.Add(("folder", $"{folderPath}/"));
+        }
+
+        var sql = folderPath is null
+            ? afterPublicId is null ? FirstPageSql : NextPageSql
+            : afterPublicId is null ? FirstFolderPageSql : NextFolderPageSql;
+        return await QueryAsync(sql, cancellationToken, [.. parameters]);
+    }
+
+    public Task<IReadOnlyList<string>> ListPathsAsync(long userId, CancellationToken cancellationToken = default) =>
+        dataSource.RunAsync<IReadOnlyList<string>>(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand(PathsSql, null, ("user_id", userId));
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                var paths = new List<string>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    paths.Add(reader.GetString(0));
+                }
+
+                return paths;
+            },
+            cancellationToken);
 
     public async Task<IReadOnlyList<FileRecord>> ListDeletedAsync(
         long userId, Guid? afterPublicId, int limit, CancellationToken cancellationToken = default) =>

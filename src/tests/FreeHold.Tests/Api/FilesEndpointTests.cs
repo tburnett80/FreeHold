@@ -35,8 +35,8 @@ public sealed class FilesEndpointTests : IDisposable
             .ReturnsAsync((long user, FileRecord file, long _, CancellationToken _) =>
                 _files.TryAdd((user, file.PublicId), file) ? AddFileOutcome.Added : AddFileOutcome.IdAlreadyUsed);
         _server.Index.Setup(i => i.ListAsync(
-                It.IsAny<long>(), It.IsAny<Guid?>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync((long user, Guid? _, int _, CancellationToken _) =>
+                It.IsAny<long>(), It.IsAny<Guid?>(), It.IsAny<int>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long user, Guid? _, int _, string? _, CancellationToken _) =>
                 [.. _files.Where(f => f.Key.User == user).Select(f => f.Value)]);
     }
 
@@ -566,6 +566,70 @@ public sealed class FilesEndpointTests : IDisposable
         using var response = await client.SendAsync(request, TestContext.CancellationToken);
 
         Assert.AreEqual(code, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Upload_IntoAFolder_IsKeptThereAndSaysSo()
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a.txt", "text/plain");
+        request.Headers.Add("FreeHold-Folder", "Family/Zo%C3%AB%20+1");
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        Assert.AreEqual("Family/Zoë +1", (await ReadJsonAsync(response)).GetProperty("folder").GetString());
+        Assert.EndsWith(
+            Path.Combine("library", "1", "Family", "Zoë +1", "a.txt"), Assert.ContainsSingle(StoredFiles()));
+    }
+
+    [TestMethod]
+    [DataRow("..")]
+    [DataRow("..%2F..%2Fincoming")]
+    [DataRow("%2Fetc")]
+    [DataRow("a%5Cb")]
+    [DataRow("a%00")]
+    [DataRow("caf\u00E9")]
+    public async Task Upload_FolderLeadingElsewhere_IsRefused(string folder)
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a.txt", "text/plain");
+        request.Headers.TryAddWithoutValidation("FreeHold-Folder", folder);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "invalid_folder");
+        Assert.IsEmpty(StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task Upload_FolderWithAFileInTheWay_IsRefused()
+    {
+        using var client = Client();
+        using var first = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=x", "text/plain");
+        first.Headers.Add("FreeHold-Folder", "a");
+        using var stored = await client.SendAsync(first, TestContext.CancellationToken);
+        using var second = UploadRequest(Guid.NewGuid(), [2], null, "attachment; filename=y", "text/plain");
+        second.Headers.Add("FreeHold-Folder", "a/x");
+
+        using var response = await client.SendAsync(second, TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.Conflict, "folder_unavailable");
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task ListFolders_GivesTheCallersFolders()
+    {
+        _server.Index.Setup(i => i.ListPathsAsync(1, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(["1/a/b/c.txt"]);
+        using var client = Client();
+
+        using var response = await client.GetAsync("/api/v1/files/folders", TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(
+            new[] { "a", "a/b" },
+            (await ReadJsonAsync(response)).GetProperty("folders").EnumerateArray().Select(f => f.GetString()));
     }
 
     private async Task<HttpResponseMessage> UploadAsync(

@@ -4,8 +4,8 @@ using System.Text;
 namespace FreeHold.Core.Engines;
 
 /// <summary>
-/// Puts files into a folder for the year and month they were taken. The folders can be read by any computer, so names
-/// follow the strictest rules of the common file systems.
+/// Puts files into the folder the user chose, or else one for the year and month they were taken. The folders can be
+/// read by any computer, so names follow the strictest rules of the common file systems.
 /// </summary>
 public sealed class LibraryPathEngine : ILibraryPathEngine
 {
@@ -15,21 +15,91 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
     // A longer "extension" is more likely part of the name.
     private const int MaxExtensionBytes = 20;
 
+    // The path column holds 1024 characters: this leaves room for the user's id and the file's name.
+    private const int MaxFolderLength = 500;
+    private const int MaxFolderDepth = 10;
+
     private const string Refused = "<>:\"/\\|?*";
 
     private static readonly HashSet<string> DeviceNames = new(
         ["CON", "PRN", "AUX", "NUL", .. Enumerable.Range(0, 10).SelectMany(i => new[] { $"COM{i}", $"LPT{i}" })],
         StringComparer.OrdinalIgnoreCase);
 
-    public LibraryPlace Place(long userId, DateTimeOffset? takenAt, string name)
+    public LibraryPlace Place(long userId, DateTimeOffset? takenAt, string name, string? folder = null)
     {
-        var month = takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : "Undated";
-        return new LibraryPlace(string.Create(CultureInfo.InvariantCulture, $"{userId}/{month}"), SafeName(name));
+        var chosen = folder is not null;
+        folder ??= takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : "Undated";
+
+        var safe = SafeName(name);
+
+        // In a year's folder, the names of the months are left for their folders.
+        if (IsYear(folder) && IsMonth(safe))
+        {
+            safe = "_" + safe;
+        }
+
+        return new LibraryPlace(string.Create(CultureInfo.InvariantCulture, $"{userId}/{folder}"), safe, chosen);
+    }
+
+    public string? ReadFolder(string folder)
+    {
+        // Half a surrogate pair is no text, and cannot be normalized.
+        if (folder.Length > 2 * MaxFolderLength || HasLoneSurrogate(folder))
+        {
+            return null;
+        }
+
+        var composed = folder.Normalize(NormalizationForm.FormC);
+        var parts = composed.Split('/');
+        return composed.Length <= MaxFolderLength && parts.Length <= MaxFolderDepth && parts.All(IsFolderName)
+            ? composed
+            : null;
+    }
+
+    public string FolderOf(string path)
+    {
+        var first = path.IndexOf('/', StringComparison.Ordinal);
+        var last = path.LastIndexOf('/');
+        return last > first ? path[(first + 1)..last] : "";
+    }
+
+    private static bool IsFolderName(string name) =>
+        name.Length > 0
+        && name == name.Trim(' ', '.')
+        && !name.Any(IsRefused)
+        && !IsDeviceName(name)
+        && Encoding.UTF8.GetByteCount(name) <= MaxNameBytes;
+
+    private static bool IsRefused(char c) => char.IsControl(c) || Refused.Contains(c);
+
+    private static bool IsDeviceName(string name) => DeviceNames.Contains(name.Split('.')[0].TrimEnd());
+
+    private static bool IsYear(string folder) => folder.Length == 4 && folder.All(char.IsAsciiDigit);
+
+    private static bool IsMonth(string name) =>
+        name.Length == 2 && name.All(char.IsAsciiDigit)
+        && int.Parse(name, CultureInfo.InvariantCulture) is >= 1 and <= 12;
+
+    private static bool HasLoneSurrogate(string text)
+    {
+        for (var i = 0; i < text.Length; i++)
+        {
+            if (char.IsHighSurrogate(text[i]) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1]))
+            {
+                i++;
+            }
+            else if (char.IsSurrogate(text[i]))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static string SafeName(string name)
     {
-        var safe = new string([.. name.Select(c => char.IsControl(c) || Refused.Contains(c) ? '_' : c)]);
+        var safe = new string([.. name.Select(c => IsRefused(c) ? '_' : c)]);
 
         // A leading dot hides a file, and Windows drops trailing dots and spaces.
         safe = safe.Trim(' ', '.');
@@ -38,7 +108,7 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
             return "file";
         }
 
-        if (DeviceNames.Contains(safe.Split('.')[0].TrimEnd()))
+        if (IsDeviceName(safe))
         {
             safe = "_" + safe;
         }

@@ -9,6 +9,8 @@ public sealed record UserIdentity(string Issuer, string Subject);
 /// <param name="TakenAt">When the photo or video was taken, to the second, in the time where it was taken.</param>
 /// <param name="GroupId">Shared by files that make up one item.</param>
 /// <param name="Offset">How much of the file an earlier attempt sent. The content starts from there.</param>
+/// <param name="Folder">Where the user wants the file, relative to their own folder, as sent. Null files it by when
+/// it was taken.</param>
 public sealed record UploadRequest(
     UserIdentity User,
     Guid FileId,
@@ -19,7 +21,8 @@ public sealed record UploadRequest(
     Stream Content,
     DateTimeOffset? TakenAt = null,
     Guid? GroupId = null,
-    long Offset = 0);
+    long Offset = 0,
+    string? Folder = null);
 
 public enum UploadOutcome
 {
@@ -45,6 +48,12 @@ public enum UploadOutcome
 
     /// <summary>The content stopped arriving, or a newer request continued it. What arrived is kept.</summary>
     Stalled,
+
+    /// <summary>The chosen folder has a name that is refused, or is too long or too deep.</summary>
+    InvalidFolder,
+
+    /// <summary>A file has the name of the chosen folder, or the folder is a link.</summary>
+    FolderUnavailable,
 }
 
 /// <param name="File">Set when the file is stored.</param>
@@ -64,10 +73,14 @@ public sealed record StoredFile(
     Guid? GroupId = null,
     DateTimeOffset? DeletedAt = null,
     DateTimeOffset? EraseAt = null,
-    bool HasThumbnail = false);
+    bool HasThumbnail = false,
+    string? Folder = null);
 
 /// <param name="Next">Pass as "after" to get the next page. Null on the last page.</param>
 public sealed record FilePage(IReadOnlyList<StoredFile> Files, Guid? Next);
+
+/// <param name="Folders">Relative to the user's own folder, with "/" between their parts.</param>
+public sealed record FolderList(IReadOnlyList<string> Folders);
 
 public sealed record FileDownload(StoredFile File, Stream Content);
 
