@@ -8,6 +8,9 @@ public sealed class DataStoreException(string message, Exception innerException)
 public sealed class StorageFullException(Exception? innerException = null)
     : Exception("The file storage is full.", innerException);
 
+/// <summary>A folder cannot be used: a file has the name of one of its parts, or one of them is a link.</summary>
+public sealed class FolderUnavailableException() : Exception("The folder cannot be used.");
+
 /// <summary>Another call is already receiving this upload, and it does not stand where this one continues.</summary>
 public sealed class UploadInProgressException() : Exception("The upload is already being received.");
 

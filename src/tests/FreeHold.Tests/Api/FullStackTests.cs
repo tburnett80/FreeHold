@@ -56,13 +56,67 @@ public sealed class FullStackTests : IDisposable
         Assert.HasCount(3, Directory.GetFiles(_server.StorageRoot, "*", SearchOption.AllDirectories));
     }
 
-    private async Task<HttpStatusCode> UploadAsync(HttpClient client, Guid id, byte[] bytes)
+    private async Task<HttpStatusCode> UploadAsync(HttpClient client, Guid id, byte[] bytes, string? folder = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/files/{id}");
         request.Content = new ByteArrayContent(bytes);
         request.Content.Headers.TryAddWithoutValidation("Content-Disposition", "attachment; filename=a.bin");
         request.Headers.TryAddWithoutValidation("Content-Digest", ContentDigest.Format(SHA256.HashData(bytes)));
+        if (folder is not null)
+        {
+            request.Headers.Add("FreeHold-Folder", folder);
+        }
+
         using var response = await client.SendAsync(request, TestContext.CancellationToken);
         return response.StatusCode;
+    }
+
+    [TestMethod]
+    public async Task ChosenFolder_Uploaded_IsBrowsedAndSurvivesTheBin()
+    {
+        using var client = _server.CreateClient(TestServer.CreateToken(_subject));
+        var id = Guid.NewGuid();
+        var again = Guid.NewGuid();
+        var bytes = RandomNumberGenerator.GetBytes(1000);
+
+        Assert.AreEqual(HttpStatusCode.Created, await UploadAsync(client, id, bytes, "Family/Zo%C3%AB%20100%25"));
+        Assert.AreEqual(HttpStatusCode.Created, await UploadAsync(client, again, bytes, "family/zo%C3%AB%20100%25"));
+
+        var folders = await GetAsync(client, "/api/v1/files/folders");
+        Assert.AreSequenceEqual(
+            new[] { "Family", "Family/Zoë 100%" },
+            folders.GetProperty("folders").EnumerateArray().Select(f => f.GetString()));
+        var url = "/api/v1/files?folder=" + Uri.EscapeDataString("Family/Zoë 100%");
+        var page = await GetAsync(client, url);
+        Assert.AreSequenceEqual(
+            new[] { id, again }, page.GetProperty("files").EnumerateArray().Select(f => f.GetProperty("id").GetGuid()));
+        Assert.IsEmpty((await GetAsync(client, "/api/v1/files?folder=Family")).GetProperty("files").EnumerateArray());
+        var files = Directory.GetFiles(
+            Path.Combine(_server.StorageRoot, "library"), "*", SearchOption.AllDirectories);
+        Assert.AreSequenceEqual(
+            new[] { "a (2).bin", "a.bin" }, files.Select(f => Path.GetFileName(f)).Order(StringComparer.Ordinal));
+
+        await SendAsync(client, HttpMethod.Delete, $"/api/v1/files/{id}");
+        await SendAsync(client, HttpMethod.Post, $"/api/v1/files/{id}/restore");
+        Assert.AreSequenceEqual(
+            bytes, await client.GetByteArrayAsync($"/api/v1/files/{id}", TestContext.CancellationToken));
+
+        foreach (var file in new[] { id, again })
+        {
+            await SendAsync(client, HttpMethod.Delete, $"/api/v1/files/{file}");
+            await SendAsync(client, HttpMethod.Delete, $"/api/v1/files/deleted/{file}");
+        }
+
+        Assert.IsEmpty((await GetAsync(client, "/api/v1/files/folders")).GetProperty("folders").EnumerateArray());
+    }
+
+    private Task<JsonElement> GetAsync(HttpClient client, string url) =>
+        client.GetFromJsonAsync<JsonElement>(url, TestContext.CancellationToken);
+
+    private async Task SendAsync(HttpClient client, HttpMethod method, string url)
+    {
+        using var request = new HttpRequestMessage(method, url);
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NoContent, response.StatusCode);
     }
 }

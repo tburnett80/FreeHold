@@ -56,4 +56,101 @@ public sealed class LibraryPathEngineTests
         Assert.EndsWith(kept, safe);
         Assert.DoesNotContain("\uFFFD", safe);
     }
+
+    [TestMethod]
+    public void Place_WithAChosenFolder_UsesItWhateverTheDate()
+    {
+        var takenAt = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+
+        Assert.AreEqual(
+            new LibraryPlace("7/Family/Scans", "a.jpg", true), _engine.Place(7, takenAt, "a.jpg", "Family/Scans"));
+    }
+
+    [TestMethod]
+    [DataRow("2026", "03", "_03")]
+    [DataRow("2026", "12", "_12")]
+    [DataRow("2026", "13", "13")]
+    [DataRow("2026", "3", "3")]
+    [DataRow("Scans", "03", "03")]
+    public void Place_NamedLikeAMonthInAYearsFolder_LeavesTheMonthFree(string folder, string name, string expected)
+    {
+        Assert.AreEqual(expected, _engine.Place(7, null, name, folder).FileName);
+    }
+
+    [TestMethod]
+    [DataRow("Family")]
+    [DataRow("Family/Scans")]
+    [DataRow("2026/12")]
+    [DataRow("Undated")]
+    [DataRow("incoming")]
+    [DataRow("Zoë's 🎬 100% [a]_b!")]
+    [DataRow("a/b/c/d/e/f/g/h/i/j")]
+    public void ReadFolder_UsableFolder_IsKeptAsItIs(string folder)
+    {
+        Assert.AreEqual(folder, _engine.ReadFolder(folder));
+    }
+
+    [TestMethod]
+    public void ReadFolder_DecomposedName_IsComposed()
+    {
+        Assert.AreEqual("Zo\u00EB", _engine.ReadFolder("Zoe\u0308"));
+    }
+
+    [TestMethod]
+    [DataRow("")]
+    [DataRow("/a")]
+    [DataRow("a/")]
+    [DataRow("a//b")]
+    [DataRow(".")]
+    [DataRow("..")]
+    [DataRow("a/../b")]
+    [DataRow("../a")]
+    [DataRow(".hidden")]
+    [DataRow("a.")]
+    [DataRow(" a")]
+    [DataRow("a ")]
+    [DataRow("a\\b")]
+    [DataRow("C:")]
+    [DataRow("a*")]
+    [DataRow("a?")]
+    [DataRow("a|b")]
+    [DataRow("a\"b")]
+    [DataRow("a<b>")]
+    [DataRow("a\u0000b")]
+    [DataRow("a\nb")]
+    [DataRow("CON")]
+    [DataRow("a/nul.txt")]
+    [DataRow("a/b/c/d/e/f/g/h/i/j/k")]
+    public void ReadFolder_UnusableFolder_IsRefused(string folder)
+    {
+        Assert.IsNull(_engine.ReadFolder(folder));
+    }
+
+    // Built here: a test's data cannot carry half a surrogate pair.
+    [TestMethod]
+    public void ReadFolder_HalfACharacter_IsRefused()
+    {
+        Assert.IsNull(_engine.ReadFolder("a" + '\uD800'));
+        Assert.IsNull(_engine.ReadFolder('\uDC00' + "a"));
+    }
+
+    [TestMethod]
+    public void ReadFolder_TooLong_IsRefused()
+    {
+        var part = new string('a', 100);
+
+        Assert.IsNull(_engine.ReadFolder(new string('a', 201)));
+        Assert.IsNull(_engine.ReadFolder(string.Join('/', Enumerable.Repeat(part, 5))));
+        Assert.IsNull(_engine.ReadFolder(new string('a', 5000)));
+        Assert.IsNotNull(_engine.ReadFolder(string.Join('/', part, part, part, part, new string('a', 96))));
+    }
+
+    [TestMethod]
+    [DataRow("7/a.jpg", "")]
+    [DataRow("7/Undated/a.jpg", "Undated")]
+    [DataRow("7/a/b/c.jpg", "a/b")]
+    public void FolderOf_LibraryPath_LeavesOutTheUserAndTheName(string path, string expected)
+    {
+        Assert.AreEqual(expected, _engine.FolderOf(path));
+    }
 }

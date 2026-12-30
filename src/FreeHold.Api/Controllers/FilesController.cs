@@ -18,6 +18,7 @@ public sealed class FilesController(
     private const string TakenAtHeader = "FreeHold-Taken-At";
     private const string GroupHeader = "FreeHold-Group";
     private const string OffsetHeader = "Upload-Offset";
+    private const string FolderHeader = "FreeHold-Folder";
 
     private static readonly string[] TakenAtFormats = ["yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss'Z'"];
 
@@ -32,6 +33,8 @@ public sealed class FilesController(
     /// "2026-12-29T18:20:00-05:00". The file is kept in the folder for that month.</param>
     /// <param name="group">A random id shared by files that make up one item, such as a Live Photo.</param>
     /// <param name="offset">How much of the file the server already has. The body is what comes after it.</param>
+    /// <param name="folder">Where to keep the file instead, relative to the user's own folder, such as
+    /// "Family/Scans". Percent-encoded UTF-8.</param>
     [HttpPut("{id:guid}")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limits are checked by the manager.
@@ -50,6 +53,7 @@ public sealed class FilesController(
         [FromHeader(Name = TakenAtHeader)] string? takenAt = null,
         [FromHeader(Name = GroupHeader)] string? group = null,
         [FromHeader(Name = OffsetHeader)] long offset = 0,
+        [FromHeader(Name = FolderHeader)] string? folder = null,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
@@ -111,6 +115,12 @@ public sealed class FilesController(
             groupId = parsed;
         }
 
+        // Headers carry ASCII. Anything else in one has not been encoded, and could be read more than one way.
+        if (folder is not null && !folder.All(char.IsAscii))
+        {
+            return RefuseFolder();
+        }
+
         var result = await files.UploadAsync(
             new UploadRequest(
                 User.GetUserIdentity(),
@@ -122,7 +132,8 @@ public sealed class FilesController(
                 Request.Body,
                 taken,
                 groupId,
-                offset),
+                offset,
+                folder is null ? null : Uri.UnescapeDataString(folder)),
             cancellationToken);
 
         return result.Outcome switch
@@ -153,6 +164,11 @@ public sealed class FilesController(
                 StatusCodes.Status408RequestTimeout,
                 "upload_stalled",
                 "The upload stopped arriving. Ask how much arrived and continue."),
+            UploadOutcome.InvalidFolder => RefuseFolder(),
+            UploadOutcome.FolderUnavailable => Refuse(
+                StatusCodes.Status409Conflict,
+                "folder_unavailable",
+                "A file has the name of this folder, or it is a link. Choose another."),
             UploadOutcome.OffsetMismatch => RefuseOffset(result.OffsetBytes.GetValueOrDefault()),
             _ => throw new InvalidOperationException($"Unknown upload outcome: {result.Outcome}."),
         };
@@ -174,19 +190,27 @@ public sealed class FilesController(
     /// <summary>Lists the caller's files, oldest first.</summary>
     /// <param name="after">The "next" value of the previous page.</param>
     /// <param name="limit">The most files to return.</param>
+    /// <param name="folder">Only the files directly in this folder, spelled as the folder list gives it.</param>
     [HttpGet]
     [ProducesResponseType<FilePage>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     public async Task<IActionResult> ListAsync(
         Guid? after = null,
         [Range(1, 500)] int limit = 100,
+        string? folder = null,
         CancellationToken cancellationToken = default)
     {
-        var page = await files.ListAsync(User.GetUserIdentity(), after, limit, cancellationToken);
+        var page = await files.ListAsync(User.GetUserIdentity(), after, limit, folder, cancellationToken);
         return page is null
             ? Refuse(StatusCodes.Status400BadRequest, "invalid_after", "\"after\" is not one of your files.")
             : Ok(page);
     }
+
+    /// <summary>Lists the folders that hold the caller's files, and the folders above those.</summary>
+    [HttpGet("folders")]
+    [ProducesResponseType<FolderList>(StatusCodes.Status200OK)]
+    public async Task<IActionResult> ListFoldersAsync(CancellationToken cancellationToken = default) =>
+        Ok(new FolderList(await files.ListFoldersAsync(User.GetUserIdentity(), cancellationToken)));
 
     /// <summary>Downloads a file's content.</summary>
     [HttpGet("{id:guid}")]
@@ -332,6 +356,9 @@ public sealed class FilesController(
         await files.EmptyBinAsync(User.GetUserIdentity(), cancellationToken);
         return NoContent();
     }
+
+    private ObjectResult RefuseFolder() =>
+        Refuse(StatusCodes.Status400BadRequest, "invalid_folder", $"{FolderHeader} does not name a usable folder.");
 
     private ObjectResult RefuseOffset(long offset)
     {

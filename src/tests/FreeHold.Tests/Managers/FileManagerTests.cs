@@ -33,6 +33,7 @@ public sealed class FileManagerTests
         SetStaged(Bytes.Length, SHA256.HashData(Bytes));
         SetupCommit().ReturnsAsync("7/Undated/a.jpg");
         SetAdd(AddFileOutcome.Added);
+        SetFolderUsable(true);
         _manager = new FileManager(
             _users.Object,
             _index.Object,
@@ -67,13 +68,14 @@ public sealed class FileManagerTests
 
         Assert.AreEqual(UploadOutcome.Created, result.Outcome);
         Assert.AreEqual(
-            new StoredFile(request.FileId, "a.jpg", "image/jpeg", Bytes.Length, request.Sha256, Now), result.File);
+            new StoredFile(request.FileId, "a.jpg", "image/jpeg", Bytes.Length, request.Sha256, Now, Folder: "Undated"),
+            result.File);
         Assert.AreSequenceEqual(new[] { "commit", "add" }, order);
         Assert.IsNotNull(added);
         Assert.AreNotEqual(request.FileId, added.StorageKey);
         Assert.AreEqual("7/Undated/a.jpg", added.Path);
         _contents.Verify(
-            c => c.CommitAsync(added.StorageKey, "7/Undated", "a.jpg", It.IsAny<CancellationToken>()), Times.Once);
+            c => c.CommitAsync(added.StorageKey, "7/Undated", "a.jpg", false, It.IsAny<CancellationToken>()), Times.Once);
         VerifyDeleted(Times.Never());
     }
 
@@ -89,7 +91,7 @@ public sealed class FileManagerTests
         Assert.AreEqual(takenAt, result.File?.TakenAt);
         Assert.AreEqual(group, result.File?.GroupId);
         _contents.Verify(
-            c => c.CommitAsync(It.IsAny<Guid>(), "7/2026/03", "a.jpg", It.IsAny<CancellationToken>()), Times.Once);
+            c => c.CommitAsync(It.IsAny<Guid>(), "7/2026/03", "a.jpg", false, It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [TestMethod]
@@ -282,9 +284,9 @@ public sealed class FileManagerTests
     public async Task ListAsync_ByNumberOfFiles_SaysWhetherThereIsMore(int available, bool more)
     {
         var files = Enumerable.Range(0, available).Select(_ => Record(Guid.NewGuid(), Bytes)).ToList();
-        _index.Setup(i => i.ListAsync(UserId, null, 3, It.IsAny<CancellationToken>())).ReturnsAsync(files);
+        _index.Setup(i => i.ListAsync(UserId, null, 3, null, It.IsAny<CancellationToken>())).ReturnsAsync(files);
 
-        var page = await _manager.ListAsync(Caller, null, 2, TestContext.CancellationToken);
+        var page = await _manager.ListAsync(Caller, null, 2, cancellationToken: TestContext.CancellationToken);
 
         Assert.IsNotNull(page);
         Assert.AreSequenceEqual(files.Take(2).Select(f => f.PublicId), page.Files.Select(f => f.Id));
@@ -296,9 +298,9 @@ public sealed class FileManagerTests
     {
         var after = Record(Guid.NewGuid(), Bytes);
         SetFound(after);
-        _index.Setup(i => i.ListAsync(UserId, after.PublicId, 3, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        _index.Setup(i => i.ListAsync(UserId, after.PublicId, 3, null, It.IsAny<CancellationToken>())).ReturnsAsync([]);
 
-        var page = await _manager.ListAsync(Caller, after.PublicId, 2, TestContext.CancellationToken);
+        var page = await _manager.ListAsync(Caller, after.PublicId, 2, cancellationToken: TestContext.CancellationToken);
 
         Assert.IsNotNull(page);
         Assert.IsEmpty(page.Files);
@@ -308,7 +310,7 @@ public sealed class FileManagerTests
     [TestMethod]
     public async Task ListAsync_AfterUnknownFile_ReturnsNull()
     {
-        Assert.IsNull(await _manager.ListAsync(Caller, Guid.NewGuid(), 2, TestContext.CancellationToken));
+        Assert.IsNull(await _manager.ListAsync(Caller, Guid.NewGuid(), 2, cancellationToken: TestContext.CancellationToken));
     }
 
     [TestMethod]
@@ -319,7 +321,7 @@ public sealed class FileManagerTests
         SetUser(null);
 
         var page = await _manager.ListAsync(
-            Caller, withAfter ? Guid.NewGuid() : null, 2, TestContext.CancellationToken);
+            Caller, withAfter ? Guid.NewGuid() : null, 2, cancellationToken: TestContext.CancellationToken);
 
         Assert.AreEqual(withAfter, page is null);
         Assert.IsEmpty(page?.Files ?? []);
@@ -677,6 +679,11 @@ public sealed class FileManagerTests
     private void SetStaged(long length, byte[] sha256) =>
         SetupStage().ReturnsAsync(new StagedContent(length, sha256));
 
+    private void SetFolderUsable(bool usable) =>
+        _contents.Setup(c => c.IsFolderUsableAsync(
+                It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(usable);
+
     private void SetStageFailure(Exception exception) => SetupStage().ThrowsAsync(exception);
 
     private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<StagedContent>> SetupStage() =>
@@ -686,7 +693,7 @@ public sealed class FileManagerTests
 
     private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<string>> SetupCommit() =>
         _contents.Setup(c => c.CommitAsync(
-            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()));
+            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(), It.IsAny<CancellationToken>()));
 
     private void SetAdd(AddFileOutcome outcome) => SetupAdd().ReturnsAsync(outcome);
 
@@ -740,10 +747,10 @@ public sealed class FileManagerTests
     public async Task ListAsync_SaysWhichFilesHaveAThumbnail(bool has)
     {
         var file = Record(Guid.NewGuid(), Bytes);
-        _index.Setup(i => i.ListAsync(UserId, null, 2, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
+        _index.Setup(i => i.ListAsync(UserId, null, 2, null, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
         _thumbnails.Setup(t => t.ExistsAsync(file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(has);
 
-        var page = await _manager.ListAsync(Caller, null, 1, TestContext.CancellationToken);
+        var page = await _manager.ListAsync(Caller, null, 1, cancellationToken: TestContext.CancellationToken);
 
         Assert.IsNotNull(page);
         Assert.AreEqual(has, Assert.ContainsSingle(page.Files).HasThumbnail);
@@ -769,4 +776,85 @@ public sealed class FileManagerTests
             i => i.AddAsync(
                 It.IsAny<long>(), It.IsAny<FileRecord>(), It.IsAny<long>(), It.IsAny<CancellationToken>()),
             Times.Never);
+
+    [TestMethod]
+    public async Task UploadAsync_ChosenFolder_IsKeptThereWhateverTheDate()
+    {
+        SetupCommit().ReturnsAsync("7/Family/Scans/a.jpg");
+        var takenAt = new DateTimeOffset(2026, 3, 1, 0, 0, 0, TimeSpan.Zero);
+
+        var result = await _manager.UploadAsync(
+            Request() with { Folder = "Family/Scans", TakenAt = takenAt }, TestContext.CancellationToken);
+
+        Assert.AreEqual("Family/Scans", result.File?.Folder);
+        _contents.Verify(c => c.CommitAsync(
+            It.IsAny<Guid>(), "7/Family/Scans", "a.jpg", true, It.IsAny<CancellationToken>()));
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_RefusedFolder_TouchesNothing()
+    {
+        var result = await _manager.UploadAsync(
+            Request() with { Folder = "../x" }, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.InvalidFolder, result.Outcome);
+        VerifyNothingStaged();
+        _users.Verify(
+            u => u.GetOrCreateAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_UnusableFolder_IsRefusedBeforeTheContentArrives()
+    {
+        SetFolderUsable(false);
+
+        var result = await _manager.UploadAsync(Request() with { Folder = "x" }, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.FolderUnavailable, result.Outcome);
+        VerifyNothingStaged();
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_FolderTakenWhileArriving_RemovesTheContent()
+    {
+        SetupCommit().ThrowsAsync(new FolderUnavailableException());
+
+        var result = await _manager.UploadAsync(Request() with { Folder = "x" }, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.FolderUnavailable, result.Outcome);
+        VerifyDeleted(Times.Once());
+    }
+
+    [TestMethod]
+    public async Task ListAsync_OfAFolder_AsksForItWithinTheUsersOwn()
+    {
+        var file = Record(Guid.NewGuid(), Bytes) with { Path = "7/Family/a.jpg" };
+        _index.Setup(i => i.ListAsync(UserId, null, 3, "7/Family", It.IsAny<CancellationToken>()))
+            .ReturnsAsync([file]);
+
+        var page = await _manager.ListAsync(Caller, null, 2, "Family", cancellationToken: TestContext.CancellationToken);
+
+        Assert.IsNotNull(page);
+        Assert.AreEqual("Family", Assert.ContainsSingle(page.Files).Folder);
+    }
+
+    [TestMethod]
+    public async Task ListFoldersAsync_GivesEveryFolderAndItsParentsOnce()
+    {
+        _index.Setup(i => i.ListPathsAsync(UserId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(["7/a/b/c/1.jpg", "7/a/b/2.jpg", "7/a/b/c/3.jpg", "7/2026/03/4.jpg", "7/5.jpg"]);
+
+        var folders = await _manager.ListFoldersAsync(Caller, TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(new[] { "2026", "2026/03", "a", "a/b", "a/b/c" }, folders);
+    }
+
+    [TestMethod]
+    public async Task ListFoldersAsync_NewUser_HasNone()
+    {
+        SetUser(null);
+
+        Assert.IsEmpty(await _manager.ListFoldersAsync(Caller, TestContext.CancellationToken));
+    }
 }
