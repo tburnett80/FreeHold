@@ -108,6 +108,7 @@ An upload runs in this order, so a listed file always has its content:
 - One server process is assumed.
 - For a file that is already stored, the offset is its size.
 - An incomplete upload is removed `Storage__IncompleteUploadRetentionDays` (7) after its last byte, by the clean-up that empties the bin. It does not count towards the user's limit, only towards the free disk space that must remain.
+- Once a file is stored, what is left of another upload of it is removed at once. One still being received when the file was stored is removed when that request ends.
 - The header names follow the IETF resumable upload draft, but the protocol is FreeHold's own.
 
 ## The library

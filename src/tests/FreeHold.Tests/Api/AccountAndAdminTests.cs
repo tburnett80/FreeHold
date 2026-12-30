@@ -416,6 +416,10 @@ public sealed class AccountAndAdminTests : IDisposable
             page.Headers.GetValues("Content-Security-Policy").Single());
         Assert.AreEqual(TestServer.Issuer, signIn.GetProperty("authority").GetString());
         Assert.AreEqual("freehold-admin", signIn.GetProperty("clientId").GetString());
+        Assert.Contains("href=\"../favicon.ico\"", await page.Content.ReadAsStringAsync(Token));
+        using var icon = await client.GetAsync("/favicon.ico", Token);
+        Assert.AreEqual(HttpStatusCode.OK, icon.StatusCode);
+        Assert.AreEqual("image/x-icon", icon.Content.Headers.ContentType?.MediaType);
         foreach (var file in new[] { "admin.js", "admin.css", "theme.js", "sha256.js" })
         {
             await AssertStatusAsync(HttpStatusCode.OK, client.GetAsync($"/admin/{file}", Token));

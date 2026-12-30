@@ -425,6 +425,37 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     }
 
     [TestMethod]
+    public async Task DiscardUploadAsync_RemovesOnlyThatUpload()
+    {
+        var other = Guid.NewGuid();
+        await InterruptAsync([1, 2]);
+        var kept = await InterruptedFileAsync(other, DateTimeOffset.UnixEpoch);
+
+        await _accessor.DiscardUploadAsync(1, _key, TestContext.CancellationToken);
+        await _accessor.DiscardUploadAsync(2, other, TestContext.CancellationToken);
+
+        Assert.AreEqual(0, await _accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken));
+        Assert.IsTrue(File.Exists(kept));
+    }
+
+    [TestMethod]
+    public async Task DiscardUploadAsync_UploadBeingReceived_IsLeftAlone()
+    {
+        await InterruptAsync([1]);
+        Task? discard = null;
+        using var content = new CallbackStream(
+            new MemoryStream([2]),
+            () => discard = _accessor.DiscardUploadAsync(1, _key, TestContext.CancellationToken));
+
+        var staged = await _accessor.StageAsync(1, _key, _key, content, 1, 2, TestContext.CancellationToken);
+
+        Assert.IsNotNull(discard);
+        await discard;
+        Assert.AreEqual(2, staged.Length);
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
     public async Task DeleteAbandonedAsync_RemovesOnlyUploadsNotWrittenSince()
     {
         var cutOff = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
@@ -488,7 +519,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     private string[] StoredFiles() => Directory.GetFiles(_root, "*", SearchOption.AllDirectories);
 
     /// <summary>Gives its bytes, then sends nothing more, like a connection lost without being closed.</summary>
-    private sealed class SilentStream(byte[] bytes) : MemoryStream(bytes)
+    internal sealed class SilentStream(byte[] bytes) : MemoryStream(bytes)
     {
         private readonly TaskCompletionSource _silent = new(TaskCreationOptions.RunContinuationsAsynchronously);
 

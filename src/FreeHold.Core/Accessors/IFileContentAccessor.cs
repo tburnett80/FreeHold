@@ -36,6 +36,9 @@ public interface IFileContentAccessor
     /// <summary>How much of an incomplete upload has been received. Zero when there is none.</summary>
     Task<long> GetReceivedLengthAsync(long userId, Guid publicId, CancellationToken cancellationToken = default);
 
+    /// <summary>Removes one incomplete upload, unless a call is receiving it. Does nothing if there is none.</summary>
+    Task DiscardUploadAsync(long userId, Guid publicId, CancellationToken cancellationToken = default);
+
     /// <summary>Removes uploads, incomplete or staged, that nothing has been added to since a time.</summary>
     Task DeleteAbandonedAsync(DateTimeOffset notWrittenSince, CancellationToken cancellationToken = default);
 

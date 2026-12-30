@@ -188,6 +188,13 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         return Task.CompletedTask;
     }
 
+    public Task DiscardUploadAsync(long userId, Guid publicId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        DeleteUnclaimed(new FileInfo(IncomingPath(userId, publicId)));
+        return Task.CompletedTask;
+    }
+
     public Task DiscardUploadsAsync(long userId, CancellationToken cancellationToken = default)
     {
         var incoming = new DirectoryInfo(Path.Combine(_root, "incoming"));
@@ -200,20 +207,9 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         foreach (var file in incoming.EnumerateFiles($"{prefix}*"))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var claim = new Claim();
 
             // One being received is stopped when it ends, as the file is then refused.
-            if (_receiving.TryAdd(file.FullName, claim))
-            {
-                try
-                {
-                    file.Delete();
-                }
-                finally
-                {
-                    Release(file.FullName, claim);
-                }
-            }
+            DeleteUnclaimed(file);
         }
 
         return Task.CompletedTask;
@@ -262,19 +258,9 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             cancellationToken.ThrowIfCancellationRequested();
 
             // An upload being received is left alone, however long ago its last byte came.
-            var claim = new Claim();
-            if (file.LastWriteTimeUtc >= notWrittenSince.UtcDateTime || !_receiving.TryAdd(file.FullName, claim))
+            if (file.LastWriteTimeUtc < notWrittenSince.UtcDateTime)
             {
-                continue;
-            }
-
-            try
-            {
-                file.Delete();
-            }
-            finally
-            {
-                Release(file.FullName, claim);
+                DeleteUnclaimed(file);
             }
         }
 
@@ -500,6 +486,24 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         }
 
         return name;
+    }
+
+    private void DeleteUnclaimed(FileInfo file)
+    {
+        var claim = new Claim();
+        if (!file.Exists || !_receiving.TryAdd(file.FullName, claim))
+        {
+            return;
+        }
+
+        try
+        {
+            file.Delete();
+        }
+        finally
+        {
+            Release(file.FullName, claim);
+        }
     }
 
     private void Release(string path, Claim claim)

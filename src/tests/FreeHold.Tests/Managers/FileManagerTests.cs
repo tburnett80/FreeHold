@@ -662,6 +662,41 @@ public sealed class FileManagerTests
     }
 
     [TestMethod]
+    [DataRow(true, 2, 1)]
+    [DataRow(true, 0, 0)]
+    [DataRow(false, 2, 0)]
+    public async Task UploadAsync_EndsWithAPartialLeft_RemovesItOnlyWhenTheFileIsStored(
+        bool stored, long left, int discards)
+    {
+        var request = Request();
+        SetStageFailure(new UploadStalledException());
+        _contents.Setup(c => c.GetReceivedLengthAsync(UserId, request.FileId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(left);
+
+        // Not stored when the upload began. Another request may have stored it by the time this one ends.
+        _index.SetupSequence(i => i.FindAsync(UserId, request.FileId, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((FileRecord?)null)
+            .ReturnsAsync(stored ? Record(request.FileId, Bytes) : null);
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Stalled, result.Outcome);
+        _contents.Verify(
+            c => c.DiscardUploadAsync(UserId, request.FileId, It.IsAny<CancellationToken>()), Times.Exactly(discards));
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_RemovingThePartialFails_StillSucceeds()
+    {
+        _contents.Setup(c => c.GetReceivedLengthAsync(UserId, It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("disk"));
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Created, result.Outcome);
+    }
+
+    [TestMethod]
     public async Task GetUploadOffsetAsync_IncompleteUpload_IsWhatHasArrived()
     {
         var id = Guid.NewGuid();
