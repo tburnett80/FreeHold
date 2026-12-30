@@ -8,10 +8,12 @@ using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Managers;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.Data.SqlClient;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
+using Moq;
 using Npgsql;
 
 namespace FreeHold.Tests.Api;
@@ -54,6 +56,70 @@ public sealed class SetupTests
         Assert.IsInstanceOfType(scope.ServiceProvider.GetRequiredService<IFileIndexAccessor>(), index);
         using var connection = scope.ServiceProvider.GetRequiredService<DbDataSource>().CreateConnection();
         Assert.IsInstanceOfType(connection, connectionType);
+    }
+
+    [TestMethod]
+    public async Task Startup_DatabaseCannotBeReached_StillAnswers()
+    {
+        using var server = new TestServer();
+        var looked = new TaskCompletionSource();
+        server.Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new DataStoreException("No database.", new TimeoutException()));
+        server.Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>()))
+            .Callback(() => looked.SetResult())
+            .ThrowsAsync(new DataStoreException("No database.", new TimeoutException()));
+        using var client = server.CreateClient();
+
+        await looked.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken);
+        using var response = await client.GetAsync("/health", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [TestMethod]
+    public void Startup_TablesFromAnEarlierVersion_StopsWithAnExplanation()
+    {
+        using var server = new TestServer();
+        server.Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+
+        var failure = Assert.ThrowsExactly<InvalidOperationException>(() => server.CreateClient());
+
+        Assert.Contains("earlier version", failure.Message);
+    }
+
+    [TestMethod]
+    public async Task Startup_AnHourLater_CleansTheBinAgain()
+    {
+        using var server = new TestServer();
+        var cleanups = new SemaphoreSlim(0);
+        server.Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>()))
+            .Callback(() => cleanups.Release())
+            .ReturnsAsync([]);
+        var clock = new HourPassingClock();
+        using var factory = server.WithWebHostBuilder(builder =>
+            builder.ConfigureTestServices(services => services.AddSingleton<TimeProvider>(clock)));
+        using var client = factory.CreateClient();
+
+        Assert.IsTrue(await cleanups.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken));
+        Assert.IsTrue(await cleanups.WaitAsync(TimeSpan.FromSeconds(10), TestContext.CancellationToken));
+        Assert.AreEqual(TimeSpan.FromHours(1), clock.Waited);
+    }
+
+    /// <summary>A clock whose first timer goes off at once, as if its wait had passed.</summary>
+    private sealed class HourPassingClock : TimeProvider
+    {
+        public TimeSpan Waited { get; private set; }
+
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            if (period != TimeSpan.FromHours(1))
+            {
+                return base.CreateTimer(callback, state, dueTime, period);
+            }
+
+            Waited = period;
+            return base.CreateTimer(callback, state, TimeSpan.Zero, Timeout.InfiniteTimeSpan);
+        }
     }
 
     [TestMethod]
@@ -167,7 +233,7 @@ public sealed class SetupTests
             upload.GetProperty("requestBody").GetProperty("content").GetProperty("application/octet-stream")
                 .GetProperty("schema").GetProperty("format").GetString());
         Assert.AreSequenceEqual(
-            new[] { "Content-Digest", "Content-Disposition", "id" },
+            new[] { "Content-Digest", "Content-Disposition", "FreeHold-Group", "FreeHold-Taken-At", "id" },
             upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
         Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);
     }

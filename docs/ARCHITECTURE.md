@@ -86,12 +86,38 @@ An upload runs in this order, so a listed file always has its content:
 
 1. Write the content to `incoming/` while computing its checksum.
 2. Compare size and checksum with what the client stated.
-3. Move the content to `content/`.
+3. Move the content into the library, in the folder for the month it was taken (see below).
 4. Add the file to the database, checking the user's limit again in the same transaction.
 
 - A failure before step 4 removes the content.
 - If step 4 fails without a clear answer, the content is removed only once the database confirms that no file uses it.
-- If the process stops part way, or the undo fails, unused content can stay on disk. It is never listed. Nothing cleans it up yet.
+- If the process stops part way, or the undo fails, unused content can stay on disk. It is never listed, and trying the upload again stores a second copy. Nothing cleans it up yet.
+
+## The library
+
+Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `Undated/` when the client gives no date, so they can be read straight from the disk.
+
+- The client says when a photo was taken (`FreeHold-Taken-At`). The server never reads content to find out.
+- `LibraryPathEngine` makes names that Linux, Windows and macOS accept. The database keeps the name as sent.
+- A name that is taken, ignoring case, gets a number, such as `IMG_1 (2).HEIC`. One server process is assumed.
+- The path is stored with the file. Moving or renaming files by hand breaks downloads.
+- Files stored before the library have no path and stay in `content/`.
+
+## Deleting
+
+| Call | Effect |
+|---|---|
+| `DELETE /api/v1/files/{id}` | moves the file to the user's bin |
+| `GET /api/v1/files/deleted` | lists the bin, with when each file will be erased |
+| `POST /api/v1/files/{id}/restore` | takes a file out of the bin |
+| `DELETE /api/v1/files/deleted/{id}` | erases one file for good |
+| `DELETE /api/v1/files/deleted` | empties the bin |
+
+A file in the bin is not listed or downloadable, stays where it is in the library, and still counts towards the user's limit. The server erases it after `Storage__DeletedRetentionDays` (30), checking as it starts and then every hour.
+
+Erasing marks the row first, so nothing can restore the file, then moves the content to `erased/<storage key>` and empties it, which frees its space. The empty file records that the content is gone: its old name in the library may since belong to a newer file, which erasing again must leave alone. Keep `erased/` with `library/` when copying or restoring storage. The row stays, because the server's database account cannot remove rows, and its id cannot be used again.
+
+An erase cut short, by a crash or a full disk, is finished when the client asks again or at the next clean-up.
 
 ## Contact and calendar sync
 

@@ -7,25 +7,73 @@ namespace FreeHold.Core.Accessors.Sqlite;
 public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileIndexAccessor
 {
     private const string SelectFiles =
-        "SELECT public_id, storage_key, name, content_type, size_bytes, sha256, created_at FROM files";
+        "SELECT public_id, storage_key, name, content_type, size_bytes, sha256, created_at, taken_at, path, group_id, "
+        + "deleted_at, erased_at FROM files";
+
+    // Text keeps the offset from UTC, which says what day it was where the photo was taken.
+    private const string TakenAtFormat = "yyyy-MM-dd'T'HH:mm:sszzz";
 
     private const string Limit = "LIMIT @limit"; // SQLite has no FETCH NEXT.
 
     private const string FindSql = $"{SelectFiles} WHERE user_id = @user_id AND public_id = @public_id";
 
-    private const string FirstPageSql = $"{SelectFiles} WHERE user_id = @user_id ORDER BY id {Limit}";
+    private const string FirstPageSql =
+        $"{SelectFiles} WHERE user_id = @user_id AND deleted_at IS NULL ORDER BY id {Limit}";
 
     private const string NextPageSql =
         $"""
         {SelectFiles}
         WHERE user_id = @user_id
+          AND deleted_at IS NULL
           AND id > (SELECT id FROM files WHERE user_id = @user_id AND public_id = @after)
         ORDER BY id {Limit}
         """;
 
+    private const string FirstDeletedSql =
+        $"{SelectFiles} WHERE user_id = @user_id AND deleted_at IS NOT NULL AND erased_at IS NULL ORDER BY id {Limit}";
+
+    private const string NextDeletedSql =
+        $"""
+        {SelectFiles}
+        WHERE user_id = @user_id
+          AND deleted_at IS NOT NULL AND erased_at IS NULL
+          AND id > (SELECT id FROM files WHERE user_id = @user_id AND public_id = @after)
+        ORDER BY id {Limit}
+        """;
+
+    private const string MarkDeletedSql =
+        """
+        UPDATE files SET deleted_at = @deleted_at
+        WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NULL
+        """;
+
+    private const string RestoreSql =
+        """
+        UPDATE files SET deleted_at = NULL
+        WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NOT NULL AND erased_at IS NULL
+        """;
+
+    private const string MarkErasedSql =
+        """
+        UPDATE files SET erased_at = @erased_at
+        WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NOT NULL AND erased_at IS NULL
+        """;
+
+    private const string MarkExpiredErasedSql =
+        "UPDATE files SET erased_at = @erased_at WHERE deleted_at <= @deleted_before AND erased_at IS NULL";
+
+    private const string ListErasedSql =
+        """
+        SELECT e.storage_key, e.path FROM files e
+        WHERE e.erased_at IS NOT NULL
+          AND NOT EXISTS (
+              SELECT 1 FROM files k WHERE k.user_id = e.user_id AND k.path = e.path AND k.erased_at IS NULL)
+        """;
+
     // SUM and COUNT do not always return a BIGINT, hence the casts.
     private const string UsedBytesSql =
-        "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) FROM files WHERE user_id = @user_id";
+        "SELECT CAST(COALESCE(SUM(size_bytes), 0) AS BIGINT) FROM files "
+        + "WHERE user_id = @user_id AND erased_at IS NULL";
 
     // SQLite has no row locks. Its transactions here are "immediate": each holds the only write lock from the start, so
     // uploads run one at a time until it ends. This only confirms that the user exists.
@@ -39,9 +87,27 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
 
     private const string AddSql =
         """
-        INSERT INTO files (user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at)
-        VALUES (@user_id, @public_id, @storage_key, @name, @content_type, @size_bytes, @sha256, @created_at)
+        INSERT INTO files (
+            user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at, taken_at, path,
+            group_id)
+        VALUES (
+            @user_id, @public_id, @storage_key, @name, @content_type, @size_bytes, @sha256, @created_at, @taken_at,
+            @path, @group_id)
         """;
+
+    public async Task<bool> HasCurrentTablesAsync(CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            // Reads no rows, but names every column.
+            await QueryAsync($"{SelectFiles} WHERE 1 = 0", cancellationToken);
+            return true;
+        }
+        catch (DataStoreException exception) when (exception.InnerException is DbException error && error.Message.Contains("no such column", StringComparison.Ordinal))
+        {
+            return false;
+        }
+    }
 
     public async Task<FileRecord?> FindAsync(
         long userId, Guid publicId, CancellationToken cancellationToken = default)
@@ -56,6 +122,62 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
             ? await QueryAsync(
                 NextPageSql, cancellationToken, ("user_id", userId), ("limit", limit), ("after", ToText(after)))
             : await QueryAsync(FirstPageSql, cancellationToken, ("user_id", userId), ("limit", limit));
+
+    public async Task<IReadOnlyList<FileRecord>> ListDeletedAsync(
+        long userId, Guid? afterPublicId, int limit, CancellationToken cancellationToken = default) =>
+        afterPublicId is { } after
+            ? await QueryAsync(
+                NextDeletedSql, cancellationToken, ("user_id", userId), ("limit", limit), ("after", ToText(after)))
+            : await QueryAsync(FirstDeletedSql, cancellationToken, ("user_id", userId), ("limit", limit));
+
+    public async Task<bool> MarkDeletedAsync(
+        long userId, Guid publicId, DateTimeOffset deletedAt, CancellationToken cancellationToken = default) =>
+        await ChangeAsync(
+            MarkDeletedSql,
+            cancellationToken,
+            ("user_id", userId),
+            ("public_id", ToText(publicId)),
+            ("deleted_at", deletedAt)) == 1;
+
+    public async Task<bool> RestoreAsync(
+        long userId, Guid publicId, CancellationToken cancellationToken = default) =>
+        await ChangeAsync(
+            RestoreSql, cancellationToken, ("user_id", userId), ("public_id", ToText(publicId))) == 1;
+
+    public async Task<bool> MarkErasedAsync(
+        long userId, Guid publicId, DateTimeOffset erasedAt, CancellationToken cancellationToken = default) =>
+        await ChangeAsync(
+            MarkErasedSql,
+            cancellationToken,
+            ("user_id", userId),
+            ("public_id", ToText(publicId)),
+            ("erased_at", erasedAt)) == 1;
+
+    public Task MarkExpiredErasedAsync(
+        DateTimeOffset deletedBefore, DateTimeOffset erasedAt, CancellationToken cancellationToken = default) =>
+        ChangeAsync(
+            MarkExpiredErasedSql,
+            cancellationToken,
+            ("deleted_before", deletedBefore),
+            ("erased_at", erasedAt));
+
+    public Task<IReadOnlyList<DeletedContent>> ListErasedAsync(CancellationToken cancellationToken = default) =>
+        dataSource.RunAsync<IReadOnlyList<DeletedContent>>(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand(ListErasedSql, null);
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                var deleted = new List<DeletedContent>();
+                while (await reader.ReadAsync(cancellationToken))
+                {
+                    deleted.Add(new DeletedContent(
+                        Guid.ParseExact(reader.GetString(0), "D"),
+                        reader.IsDBNull(1) ? null : reader.GetString(1)));
+                }
+
+                return deleted;
+            },
+            cancellationToken);
 
     public Task<long> GetUsedBytesAsync(long userId, CancellationToken cancellationToken = default) =>
         dataSource.RunAsync(
@@ -99,7 +221,10 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
                     ("content_type", file.ContentType),
                     ("size_bytes", file.SizeBytes),
                     ("sha256", Convert.ToHexStringLower(file.Sha256)),
-                    ("created_at", file.CreatedAt));
+                    ("created_at", file.CreatedAt),
+                    ("taken_at", OrNull(file.TakenAt?.ToString(TakenAtFormat, CultureInfo.InvariantCulture))),
+                    ("path", OrNull(file.Path)),
+                    ("group_id", OrNull(file.GroupId is { } group ? ToText(group) : null)));
                 await add.ExecuteNonQueryAsync(cancellationToken);
                 await transaction.CommitAsync(cancellationToken);
                 return AddFileOutcome.Added;
@@ -125,6 +250,8 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
 
     private static string ToText(Guid id) => id.ToString("D", CultureInfo.InvariantCulture);
 
+    private static object OrNull(string? value) => (object?)value ?? DBNull.Value;
+
     private static async Task LockUserAsync(
         DbConnection connection, DbTransaction transaction, long userId, CancellationToken cancellationToken) =>
         await ScalarAsync(connection, LockUserSql, transaction, cancellationToken, ("user_id", userId));
@@ -141,6 +268,17 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
             ? value
             : throw new InvalidOperationException("The database returned no value where one was expected.");
     }
+
+    /// <summary>Returns the number of rows changed.</summary>
+    private Task<int> ChangeAsync(
+        string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters) =>
+        dataSource.RunAsync(
+            async connection =>
+            {
+                await using var command = connection.CreateCommand(sql, null, parameters);
+                return await command.ExecuteNonQueryAsync(cancellationToken);
+            },
+            cancellationToken);
 
     private Task<List<FileRecord>> QueryAsync(
         string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters) =>
@@ -159,7 +297,15 @@ public sealed class SqliteFileIndexAccessor(DbDataSource dataSource) : IFileInde
                         reader.GetString(3),
                         reader.GetInt64(4),
                         Convert.FromHexString(reader.GetString(5)),
-                        reader.GetFieldValue<DateTimeOffset>(6)));
+                        reader.GetFieldValue<DateTimeOffset>(6),
+                        reader.IsDBNull(7)
+                            ? null
+                            : DateTimeOffset.ParseExact(
+                                reader.GetString(7), TakenAtFormat, CultureInfo.InvariantCulture),
+                        reader.IsDBNull(8) ? null : reader.GetString(8),
+                        reader.IsDBNull(9) ? null : Guid.ParseExact(reader.GetString(9), "D"),
+                        reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
+                        reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11)));
                 }
 
                 return files;

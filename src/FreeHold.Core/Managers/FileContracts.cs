@@ -6,6 +6,8 @@ public sealed record UserIdentity(string Issuer, string Subject);
 /// <param name="FileId">Chosen by the client, so a repeated upload is recognised.</param>
 /// <param name="Length">The size the client says it will send.</param>
 /// <param name="Sha256">The checksum the client says the content has.</param>
+/// <param name="TakenAt">When the photo or video was taken, to the second, in the time where it was taken.</param>
+/// <param name="GroupId">Shared by files that make up one item.</param>
 public sealed record UploadRequest(
     UserIdentity User,
     Guid FileId,
@@ -13,7 +15,9 @@ public sealed record UploadRequest(
     string ContentType,
     long Length,
     byte[] Sha256,
-    Stream Content);
+    Stream Content,
+    DateTimeOffset? TakenAt = null,
+    Guid? GroupId = null);
 
 public enum UploadOutcome
 {
@@ -42,12 +46,19 @@ public sealed record StoredFile(
     string ContentType,
     long SizeBytes,
     byte[] Sha256,
-    DateTimeOffset UploadedAt);
+    DateTimeOffset UploadedAt,
+    DateTimeOffset? TakenAt = null,
+    Guid? GroupId = null,
+    DateTimeOffset? DeletedAt = null,
+    DateTimeOffset? EraseAt = null);
 
 /// <param name="Next">Pass as "after" to get the next page. Null on the last page.</param>
 public sealed record FilePage(IReadOnlyList<StoredFile> Files, Guid? Next);
 
 public sealed record FileDownload(StoredFile File, Stream Content);
+
+/// <summary>How long a file stays in the bin before the server erases it.</summary>
+public sealed record BinRetention(TimeSpan Period);
 
 /// <summary>Limits for users who have none of their own.</summary>
 public sealed record UploadLimits(long MaxFileBytes, long MaxUserBytes);

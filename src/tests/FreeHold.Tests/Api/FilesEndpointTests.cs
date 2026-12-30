@@ -246,8 +246,8 @@ public sealed class FilesEndpointTests : IDisposable
         using var response = await UploadAsync(client, Guid.NewGuid(), [1], "../../escape.txt");
 
         Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
-        Assert.HasCount(1, StoredFiles());
-        Assert.DoesNotContain("escape", StoredFiles()[0]);
+        Assert.AreSequenceEqual(
+            new[] { Path.Combine(_server.StorageRoot, "library", "1", "Undated", "_.._escape.txt") }, StoredFiles());
     }
 
     [TestMethod]
@@ -343,6 +343,107 @@ public sealed class FilesEndpointTests : IDisposable
             .ReturnsAsync(user);
         _server.Users.Setup(u => u.GetOrCreateAsync(TestServer.Issuer, subject, It.IsAny<CancellationToken>()))
             .ReturnsAsync(user);
+    }
+
+    [TestMethod]
+    [DataRow("2026-12-31T23:00:00-05:00", "-05:00", "2026/12")]
+    [DataRow("2026-12-31T23:00:00Z", "+00:00", "2026/12")]
+    [DataRow(null, null, "Undated")]
+    public async Task Upload_WithOrWithoutADate_IsFiledByMonthAndListed(string? takenAt, string? offset, string folder)
+    {
+        var id = Guid.NewGuid();
+        var group = Guid.NewGuid();
+        using var client = Client();
+        var content = new ByteArrayContent([1, 2, 3]);
+        using var request = new HttpRequestMessage(HttpMethod.Put, $"/api/v1/files/{id}") { Content = content };
+        content.Headers.TryAddWithoutValidation("Content-Disposition", "attachment; filename=IMG_1.HEIC");
+        request.Headers.Add(ContentDigest.HeaderName, ContentDigest.Format(SHA256.HashData([1, 2, 3])));
+        request.Headers.Add("FreeHold-Group", group.ToString());
+        if (takenAt is not null)
+        {
+            request.Headers.Add("FreeHold-Taken-At", takenAt);
+        }
+
+        using var upload = await client.SendAsync(request, TestContext.CancellationToken);
+        using var list = await client.GetAsync("/api/v1/files", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.Created, upload.StatusCode);
+        var listed = (await ReadJsonAsync(list)).GetProperty("files")[0];
+        Assert.AreEqual(group, listed.GetProperty("groupId").GetGuid());
+        Assert.AreEqual(
+            offset is null ? null : $"2026-12-31T23:00:00{offset}", listed.GetProperty("takenAt").GetString());
+        Assert.AreSequenceEqual(
+            new[] { Path.Combine(_server.StorageRoot, "library", "1", folder, "IMG_1.HEIC") }, StoredFiles());
+    }
+
+    [TestMethod]
+    [DataRow("FreeHold-Taken-At", "2026-12-31", "invalid_taken_at")]
+    [DataRow("FreeHold-Taken-At", "2026-12-31T23:00:00", "invalid_taken_at")]
+    [DataRow("FreeHold-Group", "one", "invalid_group")]
+    public async Task Upload_BadDateOrGroup_IsRefused(string header, string value, string code)
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a.jpg", null);
+        request.Headers.Add(header, value);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        await AssertRefusedAsync(response, HttpStatusCode.BadRequest, code);
+        Assert.IsEmpty(StoredFiles());
+    }
+
+    [TestMethod]
+    [DataRow("subject-1", true, HttpStatusCode.NoContent)]
+    [DataRow("subject-1", false, HttpStatusCode.NotFound)]
+    public async Task Delete_ByWhetherTheFileWasThere_AnswersAccordingly(string subject, bool found, HttpStatusCode code)
+    {
+        var id = Guid.NewGuid();
+        if (found)
+        {
+            _server.Index.Setup(i => i.FindAsync(1, id, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new FileRecord(
+                    id, Guid.NewGuid(), "a.txt", "text/plain", 1, [], DateTimeOffset.UnixEpoch));
+        }
+
+        using var client = Client(subject);
+
+        using var response = await client.DeleteAsync($"/api/v1/files/{id}", TestContext.CancellationToken);
+
+        Assert.AreEqual(code, response.StatusCode);
+    }
+
+    [TestMethod]
+    [DataRow("GET", "/deleted", false, HttpStatusCode.OK)]
+    [DataRow("GET", "/deleted?after=8a1f0c9e-0000-0000-0000-000000000000", false, HttpStatusCode.BadRequest)]
+    [DataRow("POST", "/{id}/restore", true, HttpStatusCode.NoContent)]
+    [DataRow("POST", "/{id}/restore", false, HttpStatusCode.NotFound)]
+    [DataRow("DELETE", "/deleted/{id}", true, HttpStatusCode.NoContent)]
+    [DataRow("DELETE", "/deleted/{id}", false, HttpStatusCode.NotFound)]
+    [DataRow("DELETE", "/deleted", false, HttpStatusCode.NoContent)]
+    public async Task Bin_EachCall_AnswersAccordingly(string method, string call, bool inBin, HttpStatusCode code)
+    {
+        var id = Guid.NewGuid();
+        if (inBin)
+        {
+            _server.Index.Setup(i => i.FindAsync(1, id, It.IsAny<CancellationToken>()))
+                .ReturnsAsync(new FileRecord(
+                    id, Guid.NewGuid(), "a.txt", "text/plain", 1, [], DateTimeOffset.UnixEpoch,
+                    DeletedAt: DateTimeOffset.UnixEpoch));
+            _server.Index.Setup(i => i.RestoreAsync(1, id, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+            _server.Index.Setup(i => i.MarkErasedAsync(
+                    1, id, It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()))
+                .ReturnsAsync(true);
+        }
+
+        _server.Index.Setup(i => i.ListDeletedAsync(1, null, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([]);
+        using var client = Client("subject-1");
+        var address = $"/api/v1/files{call.Replace("{id}", id.ToString(), StringComparison.Ordinal)}";
+        using var request = new HttpRequestMessage(new HttpMethod(method), address);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(code, response.StatusCode);
     }
 
     private async Task<HttpResponseMessage> UploadAsync(

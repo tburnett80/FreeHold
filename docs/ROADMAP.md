@@ -51,11 +51,15 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 
 ## Phase 3: Photos and videos
 
+Built before phase 2, because it changes how files are stored and uploaded (decided 2026-12-29).
+
 **Goal:** an iPhone's photos and videos back up without the user thinking about it.
 
 - Automatic backup that resumes after interruptions.
+- Files on the server in a folder for each year and month, and a year and month view in the app.
+- Restoring many items into Photos, and deleting a backup from the app, with a bin that is emptied after 30 days.
 - First trial with real users, all on iPhone. They keep their existing photo backup running.
-- Delete settings and recovery of deleted items.
+- Delete settings, and letting users change how long deleted items are kept.
 - The user and admin are told when a limit or the disk is full. Uploads already stop then, from phase 1.
 - The warning that unencrypted data is readable by whoever runs the server.
 

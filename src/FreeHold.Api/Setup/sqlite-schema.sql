@@ -25,6 +25,11 @@ CREATE TABLE files (
     size_bytes   BIGINT                           NOT NULL CHECK (size_bytes >= 0),
     sha256       VARCHAR(64)                      NOT NULL,
     created_at   TIMESTAMP WITH TIME ZONE         NOT NULL,
+    taken_at     VARCHAR(25),                     -- when a photo was taken, with its offset from UTC
+    path         NATIONAL CHARACTER VARYING(1024), -- in the library. null: stored before there was one
+    group_id     VARCHAR(36),                     -- shared by files that make up one item
+    deleted_at   TIMESTAMP WITH TIME ZONE,        -- the user moved it to the bin
+    erased_at    TIMESTAMP WITH TIME ZONE,        -- its content is gone for good. The row stays
     UNIQUE (user_id, public_id)
 );
 

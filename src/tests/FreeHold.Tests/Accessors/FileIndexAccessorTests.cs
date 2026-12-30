@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Globalization;
 using FreeHold.Core.Accessors;
 using Npgsql;
 
@@ -16,12 +17,18 @@ public abstract class FileIndexAccessorTests
         "image/jpeg",
         40,
         [1, 2, 3],
-        new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero));
+        new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero),
+        new DateTimeOffset(2029, 12, 31, 23, 0, 0, TimeSpan.FromHours(-5)),
+        "7/2029/12/a.jpg",
+        Guid.NewGuid());
 
     public required TestContext TestContext { get; set; }
 
     /// <summary>How this database locks a row.</summary>
     protected abstract string LockClause { get; }
+
+    /// <summary>What the database says about a column it does not have.</summary>
+    protected abstract DbException MissingColumn { get; }
 
     protected abstract IFileIndexAccessor Create(DbDataSource database);
 
@@ -37,6 +44,31 @@ public abstract class FileIndexAccessorTests
         Assert.AreSequenceEqual(File.Sha256, found.Sha256);
         Assert.AreEqual(File, found with { Sha256 = File.Sha256 });
         Assert.AreEqual(File.PublicId.ToString(), database.Parameters[0]["public_id"]);
+    }
+
+    [TestMethod]
+    public async Task FindAsync_FileWithoutOptionalValues_LeavesThemEmpty()
+    {
+        var file = File with { TakenAt = null, Path = null, GroupId = null };
+        var database = new FakeDatabase(FakeDatabase.Rows(Row(file)));
+
+        var found = await Create(database).FindAsync(UserId, file.PublicId, TestContext.CancellationToken);
+
+        Assert.IsNotNull(found);
+        Assert.AreEqual(file, found with { Sha256 = file.Sha256 });
+    }
+
+    [TestMethod]
+    public async Task AddAsync_FileWithoutOptionalValues_SendsNulls()
+    {
+        var database = new FakeDatabase(UserId, 0L, 0L, null);
+
+        await Create(database).AddAsync(
+            UserId, File with { TakenAt = null, Path = null, GroupId = null }, 100, TestContext.CancellationToken);
+
+        Assert.AreEqual(DBNull.Value, database.Parameters[^1]["taken_at"]);
+        Assert.AreEqual(DBNull.Value, database.Parameters[^1]["path"]);
+        Assert.AreEqual(DBNull.Value, database.Parameters[^1]["group_id"]);
     }
 
     [TestMethod]
@@ -63,6 +95,115 @@ public abstract class FileIndexAccessorTests
         Assert.AreSequenceEqual(new[] { File.PublicId, second.PublicId }, files.Select(f => f.PublicId));
         Assert.AreEqual(5, database.Parameters[0]["limit"]);
         Assert.AreEqual(after?.ToString(), database.Parameters[0].GetValueOrDefault("after"));
+    }
+
+    [TestMethod]
+    public async Task FindAsync_DeletedFile_SaysWhenItWasDeleted()
+    {
+        var deletedAt = new DateTimeOffset(2030, 5, 6, 7, 8, 9, TimeSpan.Zero);
+        var database = new FakeDatabase(FakeDatabase.Rows(Row(File with { DeletedAt = deletedAt })));
+
+        var found = await Create(database).FindAsync(UserId, File.PublicId, TestContext.CancellationToken);
+
+        Assert.AreEqual(deletedAt, found?.DeletedAt);
+    }
+
+    [TestMethod]
+    [DataRow(1, true)]
+    [DataRow(0, false)]
+    public async Task MarkDeletedAsync_ByRowsChanged_SaysWhetherTheFileWasThere(int rows, bool expected)
+    {
+        var database = new FakeDatabase(rows);
+        var now = new DateTimeOffset(2030, 5, 6, 7, 8, 9, TimeSpan.Zero);
+
+        var marked = await Create(database)
+            .MarkDeletedAsync(UserId, File.PublicId, now, TestContext.CancellationToken);
+
+        Assert.AreEqual(expected, marked);
+        Assert.AreEqual(now, database.Parameters[0]["deleted_at"]);
+        Assert.AreEqual(UserId, database.Parameters[0]["user_id"]);
+    }
+
+    [TestMethod]
+    public async Task ListErasedAsync_ReturnsWhereEachContentIs()
+    {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var database = new FakeDatabase(FakeDatabase.Rows(
+            [first.ToString(), "7/2029/12/a.jpg"], [second.ToString(), null]));
+
+        var deleted = await Create(database).ListErasedAsync(TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(
+            new[] { new DeletedContent(first, "7/2029/12/a.jpg"), new DeletedContent(second, null) }, deleted);
+    }
+
+    [TestMethod]
+    public async Task HasCurrentTablesAsync_EveryColumnThere_IsTrue()
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows());
+
+        Assert.IsTrue(await Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
+        Assert.Contains("erased_at", database.Log[0]);
+    }
+
+    [TestMethod]
+    public async Task HasCurrentTablesAsync_ColumnMissing_IsFalse()
+    {
+        var database = new FakeDatabase(MissingColumn);
+
+        Assert.IsFalse(await Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task HasCurrentTablesAsync_OtherFailure_IsReported()
+    {
+        var database = new FakeDatabase(new TimeoutException());
+
+        await Assert.ThrowsExactlyAsync<DataStoreException>(
+            () => Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task ListDeletedAsync_PagesAsTheListDoes()
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows(), FakeDatabase.Rows());
+        var accessor = Create(database);
+
+        await accessor.ListDeletedAsync(UserId, null, 5, TestContext.CancellationToken);
+        await accessor.ListDeletedAsync(UserId, File.PublicId, 5, TestContext.CancellationToken);
+
+        Assert.IsTrue(database.Log.TrueForAll(sql => sql.Contains("erased_at IS NULL")));
+        Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
+    }
+
+    [TestMethod]
+    [DataRow(1, true)]
+    [DataRow(0, false)]
+    public async Task RestoreAndMarkErased_ByRowsChanged_SayWhetherTheFileWasInTheBin(int rows, bool expected)
+    {
+        var database = new FakeDatabase(rows, rows);
+        var accessor = Create(database);
+
+        Assert.AreEqual(expected, await accessor.RestoreAsync(UserId, File.PublicId, TestContext.CancellationToken));
+        Assert.AreEqual(
+            expected,
+            await accessor.MarkErasedAsync(
+                UserId, File.PublicId, DateTimeOffset.UnixEpoch, TestContext.CancellationToken));
+        Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
+    }
+
+    [TestMethod]
+    public async Task MarkExpiredErasedAsync_PassesBothTimes()
+    {
+        var database = new FakeDatabase(3);
+        var cutoff = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+
+        await Create(database)
+            .MarkExpiredErasedAsync(cutoff, cutoff.AddDays(30), TestContext.CancellationToken);
+
+        Assert.AreEqual(cutoff, database.Parameters[0]["deleted_before"]);
+        Assert.AreEqual(cutoff.AddDays(30), database.Parameters[0]["erased_at"]);
     }
 
     [TestMethod]
@@ -108,6 +249,9 @@ public abstract class FileIndexAccessorTests
             ["size_bytes"] = File.SizeBytes,
             ["sha256"] = "010203",
             ["created_at"] = File.CreatedAt,
+            ["taken_at"] = "2029-12-31T23:00:00-05:00",
+            ["path"] = File.Path,
+            ["group_id"] = File.GroupId.ToString(),
         };
         Assert.AreEquivalent(expected.ToList(), database.Parameters[^1].ToList());
     }
@@ -196,5 +340,16 @@ public abstract class FileIndexAccessorTests
             file.SizeBytes,
             Convert.ToHexStringLower(file.Sha256),
             file.CreatedAt,
+            file.TakenAt?.ToString("yyyy-MM-dd'T'HH:mm:sszzz", CultureInfo.InvariantCulture),
+            file.Path,
+            file.GroupId?.ToString(),
+            file.DeletedAt,
+            file.ErasedAt,
         ];
+}
+
+/// <summary>A database error with a given message and state.</summary>
+public sealed class FakeDbException(string message, string? sqlState = null) : DbException(message)
+{
+    public override string? SqlState => sqlState;
 }

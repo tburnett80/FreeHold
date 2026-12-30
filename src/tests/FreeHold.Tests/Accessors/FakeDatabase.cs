@@ -135,8 +135,8 @@ public sealed class FakeDatabase(params object?[] results) : DbDataSource
 
         public override int ExecuteNonQuery()
         {
-            database.Run(this);
-            return 1;
+            // A number prepared for the command is the rows it changed.
+            return database.Run(this) is int rows ? rows : 1;
         }
 
         public override object? ExecuteScalar() => database.Run(this);

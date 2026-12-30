@@ -8,6 +8,8 @@ namespace FreeHold.Tests.Accessors.Postgres;
 [TestCategory("Unit")]
 public sealed class PostgresFileIndexAccessorTests : FileIndexAccessorTests
 {
+    protected override DbException MissingColumn => new FakeDbException("column does not exist", "42703");
+
     protected override string LockClause => "FOR UPDATE";
 
     protected override IFileIndexAccessor Create(DbDataSource database) => new PostgresFileIndexAccessor(database);

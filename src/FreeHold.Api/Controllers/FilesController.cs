@@ -1,4 +1,5 @@
 using System.ComponentModel.DataAnnotations;
+using System.Globalization;
 using System.Net.Mime;
 using FreeHold.Api.Http;
 using FreeHold.Core.Managers;
@@ -13,11 +14,18 @@ public sealed class FilesController(IFileManager files) : ControllerBase
 {
     private const int MaxNameLength = 1024;
     private const int MaxContentTypeLength = 255;
+    private const string TakenAtHeader = "FreeHold-Taken-At";
+    private const string GroupHeader = "FreeHold-Group";
+
+    private static readonly string[] TakenAtFormats = ["yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss'Z'"];
 
     /// <summary>Stores a file. Sending the same file again with the same id is safe.</summary>
     /// <param name="id">A new random id chosen by the client.</param>
     /// <param name="contentDigest">The content's SHA-256, as "sha-256=:base64:" (RFC 9530).</param>
     /// <param name="contentDisposition">The file's name, as "attachment; filename*=UTF-8''name" (RFC 6266).</param>
+    /// <param name="takenAt">When a photo or video was taken, in the time where it was taken, such as
+    /// "2026-12-29T18:20:00-05:00". The file is kept in the folder for that month.</param>
+    /// <param name="group">A random id shared by files that make up one item, such as a Live Photo.</param>
     [HttpPut("{id:guid}")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limits are checked by the manager.
@@ -32,6 +40,8 @@ public sealed class FilesController(IFileManager files) : ControllerBase
         Guid id,
         [FromHeader(Name = ContentDigest.HeaderName), Required] string contentDigest,
         [FromHeader(Name = "Content-Disposition"), Required] string contentDisposition,
+        [FromHeader(Name = TakenAtHeader)] string? takenAt = null,
+        [FromHeader(Name = GroupHeader)] string? group = null,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
@@ -58,8 +68,39 @@ public sealed class FilesController(IFileManager files) : ControllerBase
             return Refuse(StatusCodes.Status400BadRequest, "invalid_content_type", "Content-Type is not valid.");
         }
 
+        DateTimeOffset? taken = null;
+        if (takenAt is not null)
+        {
+            if (!DateTimeOffset.TryParseExact(
+                takenAt,
+                TakenAtFormats,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal,
+                out var parsed))
+            {
+                return Refuse(
+                    StatusCodes.Status400BadRequest,
+                    "invalid_taken_at",
+                    $"{TakenAtHeader} must be a time with its offset, such as 2026-12-29T18:20:00-05:00.");
+            }
+
+            taken = parsed;
+        }
+
+        Guid? groupId = null;
+        if (group is not null)
+        {
+            if (!Guid.TryParseExact(group, "D", out var parsed))
+            {
+                return Refuse(StatusCodes.Status400BadRequest, "invalid_group", $"{GroupHeader} must be a GUID.");
+            }
+
+            groupId = parsed;
+        }
+
         var result = await files.UploadAsync(
-            new UploadRequest(User.GetUserIdentity(), id, name, contentType, length, sha256, Request.Body),
+            new UploadRequest(
+                User.GetUserIdentity(), id, name, contentType, length, sha256, Request.Body, taken, groupId),
             cancellationToken);
 
         return result.Outcome switch
@@ -120,6 +161,59 @@ public sealed class FilesController(IFileManager files) : ControllerBase
         Response.Headers[ContentDigest.HeaderName] = ContentDigest.Format(download.File.Sha256);
         Response.Headers.XContentTypeOptions = "nosniff";
         return File(download.Content, download.File.ContentType, download.File.Name);
+    }
+
+    /// <summary>Moves a file to the bin. It can be restored until the server erases it.</summary>
+    [HttpDelete("{id:guid}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeleteAsync(Guid id, CancellationToken cancellationToken = default) =>
+        await files.DeleteAsync(User.GetUserIdentity(), id, cancellationToken)
+            ? NoContent()
+            : Refuse(StatusCodes.Status404NotFound, "file_not_found", "You have no file with this id.");
+
+    /// <summary>Lists the files in the caller's bin, oldest first.</summary>
+    /// <param name="after">The "next" value of the previous page.</param>
+    /// <param name="limit">The most files to return.</param>
+    [HttpGet("deleted")]
+    [ProducesResponseType<FilePage>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> ListDeletedAsync(
+        Guid? after = null,
+        [Range(1, 500)] int limit = 100,
+        CancellationToken cancellationToken = default)
+    {
+        var page = await files.ListDeletedAsync(User.GetUserIdentity(), after, limit, cancellationToken);
+        return page is null
+            ? Refuse(StatusCodes.Status400BadRequest, "invalid_after", "\"after\" is not one of your files.")
+            : Ok(page);
+    }
+
+    /// <summary>Takes a file out of the bin.</summary>
+    [HttpPost("{id:guid}/restore")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> RestoreAsync(Guid id, CancellationToken cancellationToken = default) =>
+        await files.RestoreAsync(User.GetUserIdentity(), id, cancellationToken)
+            ? NoContent()
+            : Refuse(StatusCodes.Status404NotFound, "file_not_found", "You have no file with this id.");
+
+    /// <summary>Erases a file in the bin for good.</summary>
+    [HttpDelete("deleted/{id:guid}")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> EraseAsync(Guid id, CancellationToken cancellationToken = default) =>
+        await files.EraseAsync(User.GetUserIdentity(), id, cancellationToken)
+            ? NoContent()
+            : Refuse(StatusCodes.Status404NotFound, "file_not_found", "Your bin has no file with this id.");
+
+    /// <summary>Erases everything in the bin for good.</summary>
+    [HttpDelete("deleted")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> EmptyBinAsync(CancellationToken cancellationToken = default)
+    {
+        await files.EmptyBinAsync(User.GetUserIdentity(), cancellationToken);
+        return NoContent();
     }
 
     private static string? ReadName(string contentDisposition)

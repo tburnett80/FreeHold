@@ -45,6 +45,13 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
     public Mock<IFileIndexAccessor> Index { get; } = new();
 
+    public TestServer()
+    {
+        // What the server asks of the database as it starts.
+        Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+    }
+
     /// <summary>Set to use the real database accessors. Nothing connects until they are used.</summary>
     public string? DatabaseConnection { get; init; }
 
