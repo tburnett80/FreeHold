@@ -8,6 +8,7 @@ public sealed class FileManager(
     IUserAccessor users,
     IFileIndexAccessor index,
     IFileContentAccessor contents,
+    IThumbnailAccessor thumbnails,
     ILibraryPathEngine paths,
     UploadLimits limits,
     BinRetention retention,
@@ -30,7 +31,7 @@ public sealed class FileManager(
         var existing = await index.FindAsync(user.Id, request.FileId, cancellationToken);
         if (existing is not null)
         {
-            return CompareWithExisting(request, existing);
+            return await CompareWithExistingAsync(request, existing, cancellationToken);
         }
 
         // Checked again when the file is added. This check avoids receiving content that cannot be kept.
@@ -90,7 +91,7 @@ public sealed class FileManager(
 
         // One extra shows whether there is another page.
         var files = await index.ListAsync(record.Id, after, limit + 1, cancellationToken);
-        return ToPage(files, limit);
+        return await ToPageAsync(files, limit, cancellationToken);
     }
 
     public async Task<FileDownload?> DownloadAsync(
@@ -109,7 +110,7 @@ public sealed class FileManager(
         }
 
         var content = await contents.OpenAsync(file.StorageKey, file.Path, cancellationToken);
-        return new FileDownload(ToStoredFile(file), content);
+        return new FileDownload(await ToStoredFileAsync(file, cancellationToken), content);
     }
 
     public async Task<bool> DeleteAsync(
@@ -144,7 +145,7 @@ public sealed class FileManager(
         }
 
         var files = await index.ListDeletedAsync(record.Id, after, limit + 1, cancellationToken);
-        return ToPage(files, limit);
+        return await ToPageAsync(files, limit, cancellationToken);
     }
 
     public async Task<bool> RestoreAsync(
@@ -178,7 +179,7 @@ public sealed class FileManager(
         }
 
         // Not cancellable: the file is already marked, so finish even if the client has gone.
-        await contents.EraseAsync(file.StorageKey, file.Path, CancellationToken.None);
+        await EraseContentAsync(file.StorageKey, file.Path, CancellationToken.None);
         return true;
     }
 
@@ -199,7 +200,7 @@ public sealed class FileManager(
                 if (await index.MarkErasedAsync(
                     record.Id, file.PublicId, timeProvider.GetUtcNow(), cancellationToken))
                 {
-                    await contents.EraseAsync(file.StorageKey, file.Path, CancellationToken.None);
+                    await EraseContentAsync(file.StorageKey, file.Path, CancellationToken.None);
                 }
             }
         }
@@ -223,13 +224,20 @@ public sealed class FileManager(
         {
             try
             {
-                await contents.EraseAsync(erased.StorageKey, erased.Path, cancellationToken);
+                await EraseContentAsync(erased.StorageKey, erased.Path, cancellationToken);
             }
             catch (IOException exception)
             {
                 logger.LogWarning(exception, "Could not erase deleted content {StorageKey}.", erased.StorageKey);
             }
         }
+    }
+
+    // The thumbnail goes first: should it fail, the file's place is not yet free, so the next clean-up tries both again.
+    private async Task EraseContentAsync(Guid storageKey, string? path, CancellationToken cancellationToken)
+    {
+        await thumbnails.DeleteAsync(storageKey, cancellationToken);
+        await contents.EraseAsync(storageKey, path, cancellationToken);
     }
 
     private async Task<(UserRecord? User, FileRecord? File)> FindAsync(
@@ -316,7 +324,7 @@ public sealed class FileManager(
 
         if (outcome == AddFileOutcome.Added)
         {
-            return new UploadResult(UploadOutcome.Created, ToStoredFile(file));
+            return new UploadResult(UploadOutcome.Created, ToStoredFile(file, hasThumbnail: false));
         }
 
         await UndoContentAsync(file.StorageKey, file.Path);
@@ -329,7 +337,7 @@ public sealed class FileManager(
         var winner = await index.FindAsync(userId, request.FileId, CancellationToken.None);
         return winner is null
             ? new UploadResult(UploadOutcome.Conflict)
-            : CompareWithExisting(request, winner);
+            : await CompareWithExistingAsync(request, winner, CancellationToken.None);
     }
 
     // The failed call may still have saved the file. Deleting its content then would lose data, so an unused file is
@@ -366,18 +374,28 @@ public sealed class FileManager(
         }
     }
 
-    private UploadResult CompareWithExisting(UploadRequest request, FileRecord existing) =>
+    private async Task<UploadResult> CompareWithExistingAsync(
+        UploadRequest request, FileRecord existing, CancellationToken cancellationToken) =>
         existing.DeletedAt is null && existing.SizeBytes == request.Length && existing.Sha256.AsSpan().SequenceEqual(request.Sha256)
-            ? new UploadResult(UploadOutcome.AlreadyStored, ToStoredFile(existing))
+            ? new UploadResult(UploadOutcome.AlreadyStored, await ToStoredFileAsync(existing, cancellationToken))
             : new UploadResult(UploadOutcome.Conflict);
 
-    private FilePage ToPage(IReadOnlyList<FileRecord> files, int limit)
+    private async Task<FilePage> ToPageAsync(
+        IReadOnlyList<FileRecord> files, int limit, CancellationToken cancellationToken)
     {
-        var page = files.Take(limit).Select(ToStoredFile).ToList();
+        var page = new List<StoredFile>();
+        foreach (var file in files.Take(limit))
+        {
+            page.Add(await ToStoredFileAsync(file, cancellationToken));
+        }
+
         return new FilePage(page, files.Count > limit ? page[^1].Id : null);
     }
 
-    private StoredFile ToStoredFile(FileRecord file) =>
+    private async Task<StoredFile> ToStoredFileAsync(FileRecord file, CancellationToken cancellationToken) =>
+        ToStoredFile(file, await thumbnails.ExistsAsync(file.StorageKey, cancellationToken));
+
+    private StoredFile ToStoredFile(FileRecord file, bool hasThumbnail) =>
         new(
             file.PublicId,
             file.Name,
@@ -388,5 +406,6 @@ public sealed class FileManager(
             file.TakenAt,
             file.GroupId,
             file.DeletedAt,
-            file.DeletedAt + retention.Period);
+            file.DeletedAt + retention.Period,
+            hasThumbnail);
 }

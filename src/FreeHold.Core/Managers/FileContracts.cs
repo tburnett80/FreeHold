@@ -63,12 +63,34 @@ public sealed record StoredFile(
     DateTimeOffset? TakenAt = null,
     Guid? GroupId = null,
     DateTimeOffset? DeletedAt = null,
-    DateTimeOffset? EraseAt = null);
+    DateTimeOffset? EraseAt = null,
+    bool HasThumbnail = false);
 
 /// <param name="Next">Pass as "after" to get the next page. Null on the last page.</param>
 public sealed record FilePage(IReadOnlyList<StoredFile> Files, Guid? Next);
 
 public sealed record FileDownload(StoredFile File, Stream Content);
+
+/// <param name="FileId">The file the thumbnail shows.</param>
+/// <param name="Length">The size the client says the thumbnail has.</param>
+/// <param name="Sha256">The checksum the client says it has.</param>
+public sealed record ThumbnailUpload(UserIdentity User, Guid FileId, long Length, byte[] Sha256, Stream Content);
+
+public enum ThumbnailOutcome
+{
+    Stored,
+
+    /// <summary>The user has no such file, or it has been erased.</summary>
+    FileNotFound,
+    TooLarge,
+
+    /// <summary>The content received does not match the stated size and checksum.</summary>
+    ContentMismatch,
+    ServerStorageFull,
+}
+
+/// <summary>The largest thumbnail that is kept. Thumbnails do not count towards a user's limit.</summary>
+public sealed record ThumbnailLimits(long MaxBytes);
 
 /// <summary>How long a file stays in the bin before the server erases it.</summary>
 public sealed record BinRetention(TimeSpan Period);

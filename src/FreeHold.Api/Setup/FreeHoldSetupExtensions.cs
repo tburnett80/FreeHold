@@ -39,6 +39,7 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<ILibraryPathEngine, LibraryPathEngine>();
         builder.Services.AddScoped<IFileManager, FileManager>();
+        builder.Services.AddScoped<IThumbnailManager, ThumbnailManager>();
         // In this order, after a SQLite database has been created where there was none.
         builder.Services.AddHostedService<DatabaseTablesCheck>();
         builder.Services.AddHostedService<BinCleanup>();
@@ -105,6 +106,8 @@ public static class FreeHoldSetupExtensions
         services.AddSingleton(new UploadRetention(TimeSpan.FromDays(storage.IncompleteUploadRetentionDays)));
         services.AddSingleton(new DiskStorageSettings(storage.RootPath, storage.MinFreeBytes));
         services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
+        services.AddSingleton(new ThumbnailLimits(storage.MaxThumbnailBytes));
+        services.AddSingleton<IThumbnailAccessor, DiskThumbnailAccessor>();
     }
 
     // The server only uses the database; its tables are created separately. SQLite is the exception (see

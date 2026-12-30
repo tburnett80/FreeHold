@@ -53,7 +53,7 @@ public static class ApiDescription
             operation.RequestBody = new OpenApiRequestBody
             {
                 Required = true,
-                Description = "The file's bytes. Send the file's own media type as Content-Type.",
+                Description = "The bytes to store. For a file, send its own media type as Content-Type.",
                 Content = new Dictionary<string, OpenApiMediaType>
                 {
                     [MediaTypeNames.Application.Octet] = new()

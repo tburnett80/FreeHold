@@ -519,7 +519,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     }
 
     /// <summary>Runs an action once, before the first read.</summary>
-    private sealed class CallbackStream(Stream inner, Action beforeFirstRead) : MemoryStream
+    internal sealed class CallbackStream(Stream inner, Action beforeFirstRead) : MemoryStream
     {
         private bool _started;
 
