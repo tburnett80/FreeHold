@@ -7,7 +7,11 @@ namespace FreeHold.Core.Accessors.Disk;
 
 /// <param name="RootPath">Folder that holds all file content.</param>
 /// <param name="MinFreeBytes">Uploads that would leave less free space than this are refused.</param>
-public sealed record DiskStorageSettings(string RootPath, long MinFreeBytes);
+public sealed record DiskStorageSettings(string RootPath, long MinFreeBytes)
+{
+    /// <summary>How long an upload may send nothing before it is given up.</summary>
+    public TimeSpan IdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+}
 
 /// <summary>
 /// Keeps content in "library", in folders and under names the caller chooses, and refuses any that lead out of it.
@@ -24,7 +28,7 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
 
     private readonly string _root = Path.GetFullPath(settings.RootPath);
     private readonly Lock _naming = new();
-    private readonly ConcurrentDictionary<string, bool> _receiving = new();
+    private readonly ConcurrentDictionary<string, Claim> _receiving = new();
 
     public async Task<StagedContent> StageAsync(
         long userId,
@@ -36,17 +40,31 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         CancellationToken cancellationToken = default)
     {
         var path = IncomingPath(userId, publicId);
-        var claimed = _receiving.TryAdd(path, true);
-        if (!claimed)
+        var claim = new Claim();
+        var claimed = true;
+        while (!_receiving.TryAdd(path, claim))
         {
-            if (offset != 0)
+            if (offset == 0)
             {
-                throw new UploadInProgressException();
+                // Another call has the upload. This one brings the whole file, so it is received apart, not to be
+                // continued.
+                path = StagedPath(storageKey);
+                claimed = false;
+                break;
             }
 
-            // Another call has the upload. This one brings the whole file, so it is received apart, not to be
-            // continued.
-            path = StagedPath(storageKey);
+            if (_receiving.TryGetValue(path, out var holder))
+            {
+                // A call that continues from where the upload now stands takes it over: the holder's connection is
+                // most likely lost. Waiting until it has let go keeps two calls from writing to one file.
+                if (offset != ReceivedLength(path))
+                {
+                    throw new UploadInProgressException();
+                }
+
+                await holder.TakeOver.CancelAsync();
+                await holder.Released.Task.WaitAsync(cancellationToken);
+            }
         }
 
         try
@@ -66,7 +84,8 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             StagedContent staged;
             try
             {
-                staged = await ReceiveAsync(path, content, offset, expectedLength, cancellationToken);
+                staged = await ReceiveAsync(
+                    path, content, offset, expectedLength, claim.TakeOver.Token, cancellationToken);
             }
             catch (StorageFullException)
             {
@@ -89,7 +108,7 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         {
             if (claimed)
             {
-                _receiving.TryRemove(path, out _);
+                Release(path, claim);
             }
         }
     }
@@ -115,7 +134,8 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             cancellationToken.ThrowIfCancellationRequested();
 
             // An upload being received is left alone, however long ago its last byte came.
-            if (file.LastWriteTimeUtc >= notWrittenSince.UtcDateTime || !_receiving.TryAdd(file.FullName, true))
+            var claim = new Claim();
+            if (file.LastWriteTimeUtc >= notWrittenSince.UtcDateTime || !_receiving.TryAdd(file.FullName, claim))
             {
                 continue;
             }
@@ -126,7 +146,7 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             }
             finally
             {
-                _receiving.TryRemove(file.FullName, out _);
+                Release(file.FullName, claim);
             }
         }
 
@@ -269,8 +289,19 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         return name;
     }
 
-    private static async Task<StagedContent> ReceiveAsync(
-        string path, Stream content, long offset, long expectedLength, CancellationToken cancellationToken)
+    private void Release(string path, Claim claim)
+    {
+        _receiving.TryRemove(path, out _);
+        claim.Released.SetResult();
+    }
+
+    private async Task<StagedContent> ReceiveAsync(
+        string path,
+        Stream content,
+        long offset,
+        long expectedLength,
+        CancellationToken takenOver,
+        CancellationToken cancellationToken)
     {
         await using var file = new FileStream(path, new FileStreamOptions
         {
@@ -293,7 +324,8 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
                 hash.AppendData(buffer, 0, read);
             }
 
-            while (length <= expectedLength && (read = await content.ReadAsync(buffer, cancellationToken)) > 0)
+            using var waiting = CancellationTokenSource.CreateLinkedTokenSource(takenOver, cancellationToken);
+            while (length <= expectedLength && (read = await ReadAsync(content, buffer, waiting)) > 0)
             {
                 length += read;
                 hash.AppendData(buffer, 0, read);
@@ -305,10 +337,24 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             Flush(file);
             return new StagedContent(length, hash.GetHashAndReset());
         }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            throw new UploadStalledException();
+        }
         finally
         {
             ArrayPool<byte>.Shared.Return(buffer);
         }
+    }
+
+    // The web server's own minimum speed is an average over the whole request, so after much data it allows hours of
+    // silence.
+    private async ValueTask<int> ReadAsync(Stream content, byte[] buffer, CancellationTokenSource waiting)
+    {
+        waiting.CancelAfter(settings.IdleTimeout);
+        var read = await content.ReadAsync(buffer, waiting.Token);
+        waiting.CancelAfter(Timeout.InfiniteTimeSpan);
+        return read;
     }
 
     private static long ReceivedLength(string path)
@@ -371,4 +417,12 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
     }
 
     private static string FileName(Guid storageKey) => storageKey.ToString("N", CultureInfo.InvariantCulture);
+
+    /// <summary>A call's hold on an upload. Its token source has no timer, so it needs no disposing.</summary>
+    private sealed class Claim
+    {
+        public CancellationTokenSource TakeOver { get; } = new();
+
+        public TaskCompletionSource Released { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 }

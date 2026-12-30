@@ -302,6 +302,42 @@ public sealed class FilesEndpointTests : IDisposable
         Assert.HasCount(1, StoredFiles());
     }
 
+    // A phone that loses Wi-Fi closes nothing, so the server still has the first request open.
+    [TestMethod]
+    public async Task Upload_ConnectionGoesSilent_IsTakenOverByTheNextAttempt()
+    {
+        _server.With("Storage:MaxFileBytes", "50000000").With("Storage:MaxUserBytes", "100000000");
+        _server.UseKestrel(0);
+        _server.StartServer();
+        var address = _server.ClientOptions.BaseAddress;
+        var id = Guid.NewGuid();
+        // Enough arrives that the web server's minimum speed, an average, would allow hours of silence.
+        var bytes = RandomNumberGenerator.GetBytes(30_000_000);
+        const int sent = 20_000_000;
+        using var connection = new TcpClient();
+        await connection.ConnectAsync(address.Host, address.Port, TestContext.CancellationToken);
+        var head = $"PUT /api/v1/files/{id} HTTP/1.1\r\n"
+            + $"Host: {address.Authority}\r\n"
+            + $"Authorization: Bearer {TestServer.CreateToken()}\r\n"
+            + "Content-Disposition: attachment; filename=a\r\n"
+            + $"Content-Digest: {ContentDigest.Format(SHA256.HashData(bytes))}\r\n"
+            + $"Content-Length: {bytes.Length}\r\n\r\n";
+        await connection.GetStream().WriteAsync(Encoding.ASCII.GetBytes(head), TestContext.CancellationToken);
+        await connection.GetStream().WriteAsync(bytes.AsMemory(0, sent), TestContext.CancellationToken);
+        await WaitUntilAsync(() => StoredFiles().Sum(f => new FileInfo(f).Length) == sent);
+        using var client = Client();
+
+        using var response = await ContinueAsync(client, id, bytes, (int)await OffsetAsync(client, id));
+
+        Assert.AreEqual(HttpStatusCode.Created, response.StatusCode);
+        Assert.AreSequenceEqual(
+            bytes, await client.GetByteArrayAsync($"/api/v1/files/{id}", TestContext.CancellationToken));
+        Assert.HasCount(1, StoredFiles());
+        using var answer = new StreamReader(connection.GetStream());
+        Assert.StartsWith(
+            "HTTP/1.1 408", await answer.ReadLineAsync(TestContext.CancellationToken) ?? "");
+    }
+
     [TestMethod]
     public async Task Upload_EverythingAlreadyStored_AcceptsAnEmptyRest()
     {

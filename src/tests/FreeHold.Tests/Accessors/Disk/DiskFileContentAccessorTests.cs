@@ -341,18 +341,57 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     }
 
     [TestMethod]
-    public async Task StageAsync_ContinuedWhileBeingReceived_IsRefused()
+    public async Task StageAsync_ContinuedFromElsewhereWhileBeingReceived_IsRefused()
     {
-        Task<StagedContent>? second = null;
-        using var content = new CallbackStream(
-            new MemoryStream([1]),
-            () => second = _accessor.StageAsync(
-                1, _key, Guid.NewGuid(), Stream.Null, 1, 2, TestContext.CancellationToken));
+        using var silent = new SilentStream([1, 2]);
+        var first = _accessor.StageAsync(1, _key, _key, silent, 0, 4, TestContext.CancellationToken);
+        await silent.Silent;
 
-        await _accessor.StageAsync(1, _key, _key, content, 0, 1, TestContext.CancellationToken);
+        await Assert.ThrowsExactlyAsync<UploadInProgressException>(() => _accessor.StageAsync(
+            1, _key, Guid.NewGuid(), Stream.Null, 1, 4, TestContext.CancellationToken));
 
-        Assert.IsNotNull(second);
-        await Assert.ThrowsExactlyAsync<UploadInProgressException>(() => second);
+        Assert.IsFalse(first.IsCompleted);
+    }
+
+    [TestMethod]
+    public async Task StageAsync_ContinuedWhereASilentUploadStands_TakesItOver()
+    {
+        using var silent = new SilentStream([1, 2]);
+        var first = _accessor.StageAsync(1, _key, Guid.NewGuid(), silent, 0, 4, TestContext.CancellationToken);
+        await silent.Silent;
+        using var rest = new MemoryStream([3, 4]);
+
+        var second = await _accessor.StageAsync(1, _key, _key, rest, 2, 4, TestContext.CancellationToken);
+
+        await Assert.ThrowsExactlyAsync<UploadStalledException>(() => first);
+        Assert.AreSequenceEqual(SHA256.HashData([1, 2, 3, 4]), second.Sha256);
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task StageAsync_SendingNothingForTooLong_IsGivenUpAndKept()
+    {
+        var accessor = new DiskFileContentAccessor(
+            new DiskStorageSettings(_root, 0) { IdleTimeout = TimeSpan.FromMilliseconds(200) });
+        using var silent = new SilentStream([1, 2]);
+
+        await Assert.ThrowsExactlyAsync<UploadStalledException>(
+            () => accessor.StageAsync(1, _key, _key, silent, 0, 4, TestContext.CancellationToken));
+
+        Assert.AreEqual(2, await accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task StageAsync_CancelledWhileWaiting_IsNotReportedAsStalled()
+    {
+        using var silent = new SilentStream([1]);
+        using var gone = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
+        var upload = _accessor.StageAsync(1, _key, _key, silent, 0, 4, gone.Token);
+        await silent.Silent;
+
+        await gone.CancelAsync();
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => upload);
     }
 
     [TestMethod]
@@ -447,6 +486,28 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     }
 
     private string[] StoredFiles() => Directory.GetFiles(_root, "*", SearchOption.AllDirectories);
+
+    /// <summary>Gives its bytes, then sends nothing more, like a connection lost without being closed.</summary>
+    private sealed class SilentStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        private readonly TaskCompletionSource _silent = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        /// <summary>Done once everything was read and more is being waited for.</summary>
+        public Task Silent => _silent.Task;
+
+        public override async ValueTask<int> ReadAsync(
+            Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            if (Position < Length)
+            {
+                return await base.ReadAsync(buffer, cancellationToken);
+            }
+
+            _silent.TrySetResult();
+            await Task.Delay(Timeout.Infinite, cancellationToken);
+            return 0;
+        }
+    }
 
     /// <summary>Gives its bytes, then fails like a connection that was lost.</summary>
     private sealed class CutOffStream(byte[] bytes) : MemoryStream(bytes)

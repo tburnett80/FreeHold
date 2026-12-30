@@ -8,7 +8,7 @@ public sealed class DataStoreException(string message, Exception innerException)
 public sealed class StorageFullException(Exception? innerException = null)
     : Exception("The file storage is full.", innerException);
 
-/// <summary>Another call is already receiving this upload.</summary>
+/// <summary>Another call is already receiving this upload, and it does not stand where this one continues.</summary>
 public sealed class UploadInProgressException() : Exception("The upload is already being received.");
 
 /// <summary>An upload was continued from a place other than where it stopped.</summary>
@@ -17,3 +17,6 @@ public sealed class OffsetMismatchException(long received) : Exception("The uplo
     /// <summary>How much of the file has been received.</summary>
     public long Received { get; } = received;
 }
+
+/// <summary>An upload was given up: it stopped arriving, or a newer call took it over.</summary>
+public sealed class UploadStalledException() : Exception("The upload stopped arriving.");

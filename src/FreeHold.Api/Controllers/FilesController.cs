@@ -37,6 +37,7 @@ public sealed class FilesController(IFileManager files) : ControllerBase
     [ProducesResponseType<StoredFile>(StatusCodes.Status201Created)]
     [ProducesResponseType<StoredFile>(StatusCodes.Status200OK)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status408RequestTimeout)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status411LengthRequired)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status413PayloadTooLarge)]
@@ -147,6 +148,10 @@ public sealed class FilesController(IFileManager files) : ControllerBase
                 StatusCodes.Status507InsufficientStorage, "server_storage_full", "The server's storage is full."),
             UploadOutcome.UploadInProgress => Refuse(
                 StatusCodes.Status409Conflict, "upload_in_progress", "This file is still being received. Try again."),
+            UploadOutcome.Stalled => Refuse(
+                StatusCodes.Status408RequestTimeout,
+                "upload_stalled",
+                "The upload stopped arriving. Ask how much arrived and continue."),
             UploadOutcome.OffsetMismatch => RefuseOffset(result.OffsetBytes.GetValueOrDefault()),
             _ => throw new InvalidOperationException($"Unknown upload outcome: {result.Outcome}."),
         };

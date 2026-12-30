@@ -37,11 +37,14 @@ public enum UploadOutcome
     UserLimitReached,
     ServerStorageFull,
 
-    /// <summary>The upload to be continued is still being received from another request.</summary>
+    /// <summary>Another request is receiving the upload, and it has not stopped at the offset.</summary>
     UploadInProgress,
 
     /// <summary>The offset is not how much of the file the server has.</summary>
     OffsetMismatch,
+
+    /// <summary>The content stopped arriving, or a newer request continued it. What arrived is kept.</summary>
+    Stalled,
 }
 
 /// <param name="File">Set when the file is stored.</param>
