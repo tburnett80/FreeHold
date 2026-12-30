@@ -102,8 +102,34 @@ public sealed class FileManager(
             return new UploadResult(UploadOutcome.FolderUnavailable);
         }
 
-        var (refused, path) = await StoreContentAsync(user.Id, request, file, place, cancellationToken);
-        return refused ?? await AddToIndexAsync(user.Id, request, file with { Path = path }, userLimit);
+        try
+        {
+            var (refused, path) = await StoreContentAsync(user.Id, request, file, place, cancellationToken);
+            return refused ?? await AddToIndexAsync(user.Id, request, file with { Path = path }, userLimit);
+        }
+        finally
+        {
+            await DiscardLeftoverAsync(user.Id, request.FileId);
+        }
+    }
+
+    // Once a file is stored, an incomplete upload of it can never be continued. One that another call was receiving
+    // when the file was stored is removed here when that call ends without finishing it.
+    private async Task DiscardLeftoverAsync(long userId, Guid fileId)
+    {
+        try
+        {
+            if (await contents.GetReceivedLengthAsync(userId, fileId, CancellationToken.None) > 0
+                && await index.FindAsync(userId, fileId, CancellationToken.None) is not null)
+            {
+                await contents.DiscardUploadAsync(userId, fileId, CancellationToken.None);
+            }
+        }
+        catch (Exception exception) when (exception is DataStoreException or IOException or UnauthorizedAccessException)
+        {
+            // The clean-up of abandoned uploads removes it later.
+            logger.LogWarning(exception, "Could not remove what was left of an upload of file {FileId}.", fileId);
+        }
     }
 
     public async Task<long> GetUploadOffsetAsync(

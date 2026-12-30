@@ -13,10 +13,9 @@ Where things stand (2026-12-30):
 | 2 Administration | done | waiting and refused screens belong to the app |
 | 3 Photos and videos | done; automatic backup was built before the admin interface | automatic backup built; see the app's repository for what is left |
 | 4 Encryption | done, including turning it on later and replacing the key | see the app's repository |
-| 5 Android | nothing needed | not started |
 | 6 Contacts and calendar | the sync API is done | not started |
 
-The first release is phases 0 to 6. No outside expert has audited the encryption.
+The first release is phases 0 to 4 and 6. Phase 5, Android, moved to Later (decided 2026-12-30); the other numbers are unchanged. No outside expert has audited the encryption.
 
 ## Phase 0: Foundation
 
@@ -94,15 +93,6 @@ Built before phase 2, because it changes how files are stored and uploaded (deci
 
 **Done when:** encrypted photos restore to a new device using only the server and the key backup, and also open with a standard `age` tool.
 
-## Phase 5: Android
-
-**Goal:** the Android app does everything the iPhone app does.
-
-- The Android app, covering phases 1, 3 and 4.
-- Full `age` trial: a large video encrypted on each platform decrypts on the other.
-
-**Done when:** a user can move from iPhone to Android, or back, and restore everything.
-
 ## Phase 6: Contacts and calendar
 
 **Goal:** contacts and calendars stay the same on all of a user's devices.
@@ -113,7 +103,7 @@ Built before phase 2, because it changes how files are stored and uploaded (deci
 
 **Covers:** R3, R4, R8, R18, R19, and R20 for contacts and calendar entries.
 
-**Done when:** changes and deletes made on an iPhone appear on an Android phone, and the reverse, with encryption on and off.
+**Done when:** changes and deletes made on one of a user's devices appear on another, and the reverse, with encryption on and off.
 
 ## Later
 
@@ -124,6 +114,11 @@ In no particular order:
 - Review of the encryption by the community, with a private way to report problems.
 - Web client where users see their own data.
 - Sending the private key directly from one phone to another.
+- An Android app named FreeHoldHaven (was phase 5), with the iPhone app's icon and branding, as close to it in appearance and function as possible. It may back up more, as Android is more open than the iPhone.
+  - It covers what phases 1, 3, 4 and 6 give the iPhone.
+  - A large video encrypted on either platform decrypts on the other (`age` trial).
+  - Done when a user can move from iPhone to Android, or back, and restore everything, and contacts and calendar changes on one appear on the other.
+- Mirroring stored files to other providers besides the local disk: an Engine reads the incoming stream a chunk at a time and writes each chunk to several outputs. Candidates: AWS S3 and Azure Blob Storage; possibly Dropbox, Google Drive or Google Cloud Storage.
 
 ## Risks to settle early
 
@@ -131,5 +126,5 @@ In no particular order:
 |---|---|
 | iPhone builds need macOS, probably through a CI service, and an Apple developer account. Debugging on a real phone is harder without a local Mac | Start of phase 1, by getting an empty app onto a phone |
 | iPhones limit background work, so automatic backup may be slow or need the app open | Phase 3, tried out in phase 1 |
-| The mobile `age` libraries may be too immature | Phases 1 and 5 |
-| iPhone and Android store contacts differently, so some fields may not carry over | Start of phase 6 |
+| The mobile `age` libraries may be too immature | Phase 1, and the Android app |
+| iPhone and Android store contacts differently, so some fields may not carry over | Start of phase 6, so that what is stored suits both |
