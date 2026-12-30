@@ -99,7 +99,13 @@ public sealed class DatabaseIntegrationTests : IDisposable
     public async Task Files_Added_ComeBackUnchanged()
     {
         var user = await NewUserAsync();
-        var file = NewFile(5_000_000_000) with { Name = "Zoë's vidéo 🎬.mov" };
+        var file = NewFile(5_000_000_000) with
+        {
+            Name = "Zoë's vidéo 🎬.mov",
+            TakenAt = new DateTimeOffset(2029, 12, 31, 23, 0, 0, TimeSpan.FromHours(-5)),
+            Path = "1/2029/12/Zoë's vidéo 🎬.mov",
+            GroupId = Guid.NewGuid(),
+        };
 
         Assert.AreEqual(AddFileOutcome.Added, await _index.AddAsync(user, file, long.MaxValue, Token));
         var found = await _index.FindAsync(user, file.PublicId, Token);
@@ -109,6 +115,93 @@ public sealed class DatabaseIntegrationTests : IDisposable
         Assert.AreEqual(file, found with { Sha256 = file.Sha256 });
         Assert.AreEqual(file.SizeBytes, await _index.GetUsedBytesAsync(user, Token));
     }
+
+    [TestMethod]
+    public async Task Files_Deleted_MoveToTheBinAndStillCountTowardsTheLimit()
+    {
+        var user = await NewUserAsync();
+        var other = await NewUserAsync();
+        var first = NewFile(10);
+        var second = NewFile(20);
+        await _index.AddAsync(user, first, 100, Token);
+        await _index.AddAsync(user, second, 100, Token);
+        var deletedAt = new DateTimeOffset(2030, 5, 6, 7, 8, 9, TimeSpan.Zero);
+
+        Assert.IsFalse(await _index.MarkDeletedAsync(other, first.PublicId, deletedAt, Token));
+        Assert.IsTrue(await _index.MarkDeletedAsync(user, first.PublicId, deletedAt, Token));
+        Assert.IsFalse(await _index.MarkDeletedAsync(user, first.PublicId, deletedAt, Token));
+
+        Assert.AreSequenceEqual(
+            new[] { second.PublicId }, (await _index.ListAsync(user, null, 10, Token)).Select(f => f.PublicId));
+        Assert.AreSequenceEqual(
+            new[] { second.PublicId },
+            (await _index.ListAsync(user, first.PublicId, 10, Token)).Select(f => f.PublicId));
+        Assert.AreEqual(deletedAt, (await _index.FindAsync(user, first.PublicId, Token))?.DeletedAt);
+        Assert.AreSequenceEqual(
+            new[] { first.PublicId },
+            (await _index.ListDeletedAsync(user, null, 10, Token)).Select(f => f.PublicId));
+        Assert.IsEmpty(await _index.ListDeletedAsync(user, first.PublicId, 10, Token));
+        Assert.IsEmpty(await _index.ListDeletedAsync(other, null, 10, Token));
+        Assert.AreEqual(30, await _index.GetUsedBytesAsync(user, Token));
+
+        Assert.IsFalse(await _index.RestoreAsync(other, first.PublicId, Token));
+        Assert.IsTrue(await _index.RestoreAsync(user, first.PublicId, Token));
+        Assert.HasCount(2, await _index.ListAsync(user, null, 10, Token));
+
+        // Only what is in the bin can be erased.
+        Assert.IsFalse(await _index.MarkErasedAsync(user, first.PublicId, deletedAt, Token));
+        await _index.MarkDeletedAsync(user, first.PublicId, deletedAt, Token);
+        Assert.IsTrue(await _index.MarkErasedAsync(user, first.PublicId, deletedAt, Token));
+
+        Assert.IsFalse(await _index.RestoreAsync(user, first.PublicId, Token));
+        Assert.IsEmpty(await _index.ListDeletedAsync(user, null, 10, Token));
+        Assert.Contains(new DeletedContent(first.StorageKey, first.Path), await _index.ListErasedAsync(Token));
+        // The room it took can be used again.
+        Assert.AreEqual(20, await _index.GetUsedBytesAsync(user, Token));
+        Assert.AreEqual(AddFileOutcome.Added, await _index.AddAsync(user, NewFile(80), 100, Token));
+    }
+
+    [TestMethod]
+    public async Task ListErasedAsync_PlaceTakenByANewerFile_IsLeftOut()
+    {
+        var user = await NewUserAsync();
+        var path = $"{user}/2030/01/a.jpg";
+        var old = NewFile(1) with { Path = path };
+        await _index.AddAsync(user, old, 100, Token);
+        await _index.MarkDeletedAsync(user, old.PublicId, DateTimeOffset.UnixEpoch, Token);
+        await _index.MarkErasedAsync(user, old.PublicId, DateTimeOffset.UnixEpoch, Token);
+        await _index.AddAsync(user, NewFile(1) with { Path = path }, 100, Token);
+
+        Assert.DoesNotContain(new DeletedContent(old.StorageKey, path), await _index.ListErasedAsync(Token));
+    }
+
+    [TestMethod]
+    public async Task MarkExpiredErasedAsync_ErasesOnlyWhatHasBeenInTheBinLongEnough()
+    {
+        var user = await NewUserAsync();
+        var old = NewFile(1);
+        var recent = NewFile(2);
+        var live = NewFile(4);
+        foreach (var file in new[] { old, recent, live })
+        {
+            await _index.AddAsync(user, file, 100, Token);
+        }
+
+        // Far in the past, so that files other tests leave in this database are not caught by it.
+        var cutoff = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        await _index.MarkDeletedAsync(user, old.PublicId, cutoff, Token);
+        await _index.MarkDeletedAsync(user, recent.PublicId, cutoff.AddSeconds(1), Token);
+
+        await _index.MarkExpiredErasedAsync(cutoff, cutoff.AddDays(30), Token);
+
+        Assert.AreEqual(cutoff.AddDays(30), (await _index.FindAsync(user, old.PublicId, Token))?.ErasedAt);
+        Assert.IsNull((await _index.FindAsync(user, recent.PublicId, Token))?.ErasedAt);
+        Assert.AreEqual(6, await _index.GetUsedBytesAsync(user, Token));
+    }
+
+    [TestMethod]
+    public async Task HasCurrentTablesAsync_TablesOfThisVersion_IsTrue() =>
+        Assert.IsTrue(await _index.HasCurrentTablesAsync(Token));
 
     [TestMethod]
     public async Task Files_LongestAllowedName_Fits()
@@ -233,6 +326,7 @@ public sealed class DatabaseIntegrationTests : IDisposable
     [DataRow("DELETE FROM users WHERE 1 = 0")]
     [DataRow("UPDATE files SET name = 'x' WHERE 1 = 0")]
     [DataRow("UPDATE users SET subject = 'x' WHERE 1 = 0")]
+    [DataRow("UPDATE files SET path = 'x' WHERE 1 = 0")]
     [DataRow("DROP TABLE files")]
     [DataRow("CREATE TABLE extra (id INTEGER)")]
     public async Task ServerAccount_BeyondItsRights_IsDenied(string sql)

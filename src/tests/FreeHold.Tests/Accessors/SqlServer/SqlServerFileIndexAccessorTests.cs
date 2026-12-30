@@ -19,6 +19,8 @@ public sealed class SqlServerFileIndexAccessorTests : FileIndexAccessorTests
             () => Create(database).GetUsedBytesAsync(UserId, caller.Token));
     }
 
+    protected override DbException MissingColumn => new FakeDbException("Invalid column name 'erased_at'.");
+
     protected override string LockClause => "WITH (UPDLOCK, ROWLOCK)";
 
     protected override IFileIndexAccessor Create(DbDataSource database) => new SqlServerFileIndexAccessor(database);

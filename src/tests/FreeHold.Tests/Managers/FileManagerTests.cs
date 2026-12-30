@@ -1,5 +1,6 @@
 using System.Security.Cryptography;
 using FreeHold.Core.Accessors;
+using FreeHold.Core.Engines;
 using FreeHold.Core.Managers;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -29,12 +30,14 @@ public sealed class FileManagerTests
         _time.Setup(t => t.GetUtcNow()).Returns(Now);
         SetUser(new UserRecord(UserId, null));
         SetStaged(Bytes.Length, SHA256.HashData(Bytes));
+        SetupCommit().ReturnsAsync("7/Undated/a.jpg");
         SetAdd(AddFileOutcome.Added);
         _manager = new FileManager(
             _users.Object,
             _index.Object,
             _contents.Object,
-            new UploadLimits(MaxFileBytes, MaxUserBytes),
+            new LibraryPathEngine(),
+            new UploadLimits(MaxFileBytes, MaxUserBytes), new BinRetention(TimeSpan.FromDays(30)),
             _time.Object,
             NullLogger<FileManager>.Instance);
     }
@@ -46,8 +49,7 @@ public sealed class FileManagerTests
     {
         var order = new List<string>();
         FileRecord? added = null;
-        _contents.Setup(c => c.CommitAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .Callback(() => order.Add("commit")).Returns(Task.CompletedTask);
+        SetupCommit().Callback(() => order.Add("commit")).ReturnsAsync("7/Undated/a.jpg");
         _index.Setup(i => i.AddAsync(
                 UserId, It.IsAny<FileRecord>(), MaxUserBytes, It.IsAny<CancellationToken>()))
             .Callback((long _, FileRecord file, long _, CancellationToken _) =>
@@ -66,8 +68,25 @@ public sealed class FileManagerTests
         Assert.AreSequenceEqual(new[] { "commit", "add" }, order);
         Assert.IsNotNull(added);
         Assert.AreNotEqual(request.FileId, added.StorageKey);
-        _contents.Verify(c => c.CommitAsync(added.StorageKey, It.IsAny<CancellationToken>()), Times.Once);
+        Assert.AreEqual("7/Undated/a.jpg", added.Path);
+        _contents.Verify(
+            c => c.CommitAsync(added.StorageKey, "7/Undated", "a.jpg", It.IsAny<CancellationToken>()), Times.Once);
         VerifyDeleted(Times.Never());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_PhotoWithItsDate_GoesToThatMonthAndKeepsItsGroup()
+    {
+        var takenAt = new DateTimeOffset(2026, 3, 31, 23, 30, 0, TimeSpan.FromHours(-5));
+        var group = Guid.NewGuid();
+
+        var result = await _manager.UploadAsync(
+            Request() with { TakenAt = takenAt, GroupId = group }, TestContext.CancellationToken);
+
+        Assert.AreEqual(takenAt, result.File?.TakenAt);
+        Assert.AreEqual(group, result.File?.GroupId);
+        _contents.Verify(
+            c => c.CommitAsync(It.IsAny<Guid>(), "7/2026/03", "a.jpg", It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [TestMethod]
@@ -206,7 +225,7 @@ public sealed class FileManagerTests
     public async Task UploadAsync_CleanupFails_StillReportsTheOriginalResult()
     {
         SetStaged(Bytes.Length, SHA256.HashData([0]));
-        _contents.Setup(c => c.DeleteAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+        _contents.Setup(c => c.DeleteAsync(It.IsAny<Guid>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new IOException("busy"));
 
         var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
@@ -246,8 +265,7 @@ public sealed class FileManagerTests
     public async Task UploadAsync_ClientLeavesAfterContentIsStored_StillAddsTheFile()
     {
         using var client = new CancellationTokenSource();
-        _contents.Setup(c => c.CommitAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
-            .Callback(client.Cancel).Returns(Task.CompletedTask);
+        SetupCommit().Callback(client.Cancel).ReturnsAsync("7/Undated/a.jpg");
 
         var result = await _manager.UploadAsync(Request(), client.Token);
 
@@ -313,7 +331,7 @@ public sealed class FileManagerTests
         var file = Record(Guid.NewGuid(), Bytes);
         SetFound(file);
         using var content = new MemoryStream(Bytes);
-        _contents.Setup(c => c.OpenAsync(file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(content);
+        _contents.Setup(c => c.OpenAsync(file.StorageKey, file.Path, It.IsAny<CancellationToken>())).ReturnsAsync(content);
 
         var download = await _manager.DownloadAsync(Caller, file.PublicId, TestContext.CancellationToken);
 
@@ -329,7 +347,203 @@ public sealed class FileManagerTests
         SetUser(knownUser ? new UserRecord(UserId, null) : null);
 
         Assert.IsNull(await _manager.DownloadAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
-        _contents.Verify(c => c.OpenAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+        _contents.Verify(c => c.OpenAsync(It.IsAny<Guid>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [TestMethod]
+    public async Task DeleteAsync_StoredFile_MovesItToTheBinAndKeepsItsContent()
+    {
+        var file = Record(Guid.NewGuid(), Bytes);
+        SetFound(file);
+
+        Assert.IsTrue(await _manager.DeleteAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        _index.Verify(
+            i => i.MarkDeletedAsync(UserId, file.PublicId, Now, It.IsAny<CancellationToken>()), Times.Once);
+        VerifyNothingErased();
+    }
+
+    [TestMethod]
+    [DataRow(false, true)]
+    [DataRow(true, false)]
+    public async Task DeleteAsync_AlreadyDeleted_LeavesItsTimeAlone(bool erased, bool expected)
+    {
+        var file = Binned(erased);
+
+        Assert.AreEqual(expected, await _manager.DeleteAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        VerifyNothingMarked();
+    }
+
+    [TestMethod]
+    public async Task DeleteAsync_UnknownFile_ChangesNothing()
+    {
+        Assert.IsFalse(await _manager.DeleteAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+
+        VerifyNothingMarked();
+    }
+
+    [TestMethod]
+    public async Task RestoreAsync_InTheBin_TakesItOut()
+    {
+        var file = Binned();
+        _index.Setup(i => i.RestoreAsync(UserId, file.PublicId, It.IsAny<CancellationToken>())).ReturnsAsync(true);
+
+        Assert.IsTrue(await _manager.RestoreAsync(Caller, file.PublicId, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task RestoreAsync_ErasedMeanwhileOrBefore_Fails()
+    {
+        var file = Binned();
+        Assert.IsFalse(await _manager.RestoreAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        var erased = Binned(erased: true);
+        Assert.IsFalse(await _manager.RestoreAsync(Caller, erased.PublicId, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task RestoreAsync_NotDeleted_HasNothingToDo()
+    {
+        var file = Record(Guid.NewGuid(), Bytes);
+        SetFound(file);
+
+        Assert.IsTrue(await _manager.RestoreAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        _index.Verify(
+            i => i.RestoreAsync(It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_InTheBin_MarksItThenErasesItsContent()
+    {
+        var file = Binned();
+        var steps = new List<string>();
+        _index.Setup(i => i.MarkErasedAsync(UserId, file.PublicId, Now, It.IsAny<CancellationToken>()))
+            .Callback(() => steps.Add("mark"))
+            .ReturnsAsync(true);
+        _contents.Setup(c => c.EraseAsync(file.StorageKey, file.Path, CancellationToken.None))
+            .Callback(() => steps.Add("erase"))
+            .Returns(Task.CompletedTask);
+
+        Assert.IsTrue(await _manager.EraseAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        Assert.AreSequenceEqual(new[] { "mark", "erase" }, steps);
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_RestoredMeanwhile_KeepsTheContent()
+    {
+        var file = Binned();
+
+        Assert.IsFalse(await _manager.EraseAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        VerifyNothingErased();
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_Repeated_FinishesErasing()
+    {
+        var file = Binned(erased: true);
+
+        Assert.IsTrue(await _manager.EraseAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        _contents.Verify(c => c.EraseAsync(file.StorageKey, file.Path, CancellationToken.None), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_NotInTheBin_ChangesNothing()
+    {
+        var file = Record(Guid.NewGuid(), Bytes);
+        SetFound(file);
+
+        Assert.IsFalse(await _manager.EraseAsync(Caller, file.PublicId, TestContext.CancellationToken));
+
+        VerifyNothingErased();
+    }
+
+    [TestMethod]
+    public async Task ListDeletedAsync_SaysWhenEachWillBeErased()
+    {
+        var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now };
+        _index.Setup(i => i.ListDeletedAsync(UserId, null, 11, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
+
+        var page = await _manager.ListDeletedAsync(Caller, null, 10, TestContext.CancellationToken);
+
+        Assert.IsNotNull(page);
+        Assert.AreEqual(Now.AddDays(30), Assert.ContainsSingle(page.Files).EraseAt);
+    }
+
+    [TestMethod]
+    public async Task ListDeletedAsync_AfterSomeoneElsesFile_ReturnsNull() =>
+        Assert.IsNull(
+            await _manager.ListDeletedAsync(Caller, Guid.NewGuid(), 10, TestContext.CancellationToken));
+
+    [TestMethod]
+    public async Task EmptyBinAsync_ErasesEveryBatch()
+    {
+        var full = Enumerable.Range(0, 100)
+            .Select(_ => Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now }).ToList();
+        var last = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now };
+        _index.SetupSequence(i => i.ListDeletedAsync(UserId, null, 100, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(full)
+            .ReturnsAsync([last]);
+        _index.Setup(i => i.MarkErasedAsync(UserId, It.IsAny<Guid>(), Now, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(true);
+
+        await _manager.EmptyBinAsync(Caller, TestContext.CancellationToken);
+
+        _contents.Verify(
+            c => c.EraseAsync(It.IsAny<Guid>(), It.IsAny<string?>(), CancellationToken.None), Times.Exactly(101));
+    }
+
+    [TestMethod]
+    public async Task EraseExpiredAsync_MarksWhatIsOldThenErasesEvenPastAFailure()
+    {
+        var first = new DeletedContent(Guid.NewGuid(), "7/Undated/a.jpg");
+        var second = new DeletedContent(Guid.NewGuid(), null);
+        _index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([first, second]);
+        _contents.Setup(c => c.EraseAsync(first.StorageKey, first.Path, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException());
+
+        await _manager.EraseExpiredAsync(TestContext.CancellationToken);
+
+        _index.Verify(
+            i => i.MarkExpiredErasedAsync(Now.AddDays(-30), Now, It.IsAny<CancellationToken>()), Times.Once);
+        _contents.Verify(c => c.EraseAsync(second.StorageKey, null, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task DeleteAsync_UnknownUser_ChangesNothing()
+    {
+        SetUser(null);
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((UserRecord?)null);
+
+        Assert.IsFalse(await _manager.DeleteAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+
+        VerifyNothingMarked();
+        VerifyNothingErased();
+
+        Assert.IsFalse(await _manager.RestoreAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+        Assert.IsFalse(await _manager.EraseAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+        await _manager.EmptyBinAsync(Caller, TestContext.CancellationToken);
+        var page = await _manager.ListDeletedAsync(Caller, null, 10, TestContext.CancellationToken);
+        Assert.IsEmpty(page!.Files);
+        Assert.IsNull(
+            await _manager.ListDeletedAsync(Caller, Guid.NewGuid(), 10, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task DeletedFile_CannotBeDownloadedOrItsIdUsedAgain()
+    {
+        var request = Request();
+        SetFound(Record(request.FileId, Bytes) with { DeletedAt = Now });
+
+        Assert.IsNull(await _manager.DownloadAsync(Caller, request.FileId, TestContext.CancellationToken));
+        var upload = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Conflict, upload.Outcome);
     }
 
     private static UploadRequest Request() =>
@@ -349,6 +563,13 @@ public sealed class FileManagerTests
         }
     }
 
+    private FileRecord Binned(bool erased = false)
+    {
+        var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now, ErasedAt = erased ? Now : null };
+        SetFound(file);
+        return file;
+    }
+
     private void SetFound(FileRecord file) =>
         _index.Setup(i => i.FindAsync(UserId, file.PublicId, It.IsAny<CancellationToken>())).ReturnsAsync(file);
 
@@ -361,6 +582,10 @@ public sealed class FileManagerTests
         _contents.Setup(c => c.StageAsync(
             It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(), It.IsAny<CancellationToken>()));
 
+    private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<string>> SetupCommit() =>
+        _contents.Setup(c => c.CommitAsync(
+            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<CancellationToken>()));
+
     private void SetAdd(AddFileOutcome outcome) => SetupAdd().ReturnsAsync(outcome);
 
     private void SetAddFailure() =>
@@ -370,9 +595,19 @@ public sealed class FileManagerTests
         _index.Setup(i => i.AddAsync(
             It.IsAny<long>(), It.IsAny<FileRecord>(), It.IsAny<long>(), It.IsAny<CancellationToken>()));
 
+    private void VerifyNothingMarked() =>
+        _index.Verify(
+            i => i.MarkDeletedAsync(
+                It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+
+    private void VerifyNothingErased() =>
+        _contents.Verify(
+            c => c.EraseAsync(It.IsAny<Guid>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()), Times.Never);
+
     // Cleanup must not be stopped by the client leaving, hence no cancellation.
     private void VerifyDeleted(Times times) =>
-        _contents.Verify(c => c.DeleteAsync(It.IsAny<Guid>(), CancellationToken.None), times);
+        _contents.Verify(c => c.DeleteAsync(It.IsAny<Guid>(), It.IsAny<string?>(), CancellationToken.None), times);
 
     private void VerifyNothingStaged() =>
         _contents.Verify(

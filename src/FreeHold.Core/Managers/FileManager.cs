@@ -1,4 +1,5 @@
 using FreeHold.Core.Accessors;
+using FreeHold.Core.Engines;
 using Microsoft.Extensions.Logging;
 
 namespace FreeHold.Core.Managers;
@@ -7,10 +8,15 @@ public sealed class FileManager(
     IUserAccessor users,
     IFileIndexAccessor index,
     IFileContentAccessor contents,
+    ILibraryPathEngine paths,
     UploadLimits limits,
+    BinRetention retention,
     TimeProvider timeProvider,
     ILogger<FileManager> logger) : IFileManager
 {
+    // How many files of a bin are read at a time when it is emptied.
+    private const int BinBatch = 100;
+
     public async Task<UploadResult> UploadAsync(UploadRequest request, CancellationToken cancellationToken = default)
     {
         if (request.Length > limits.MaxFileBytes)
@@ -41,10 +47,13 @@ public sealed class FileManager(
             request.ContentType,
             request.Length,
             request.Sha256,
-            timeProvider.GetUtcNow());
+            timeProvider.GetUtcNow(),
+            request.TakenAt,
+            GroupId: request.GroupId);
 
-        var refused = await StoreContentAsync(file, request.Content, cancellationToken);
-        return refused ?? await AddToIndexAsync(user.Id, request, file, userLimit);
+        var place = paths.Place(user.Id, request.TakenAt, request.Name);
+        var (refused, path) = await StoreContentAsync(file, place, request.Content, cancellationToken);
+        return refused ?? await AddToIndexAsync(user.Id, request, file with { Path = path }, userLimit);
     }
 
     public async Task<FilePage?> ListAsync(
@@ -63,8 +72,7 @@ public sealed class FileManager(
 
         // One extra shows whether there is another page.
         var files = await index.ListAsync(record.Id, after, limit + 1, cancellationToken);
-        var page = files.Take(limit).Select(ToStoredFile).ToList();
-        return new FilePage(page, files.Count > limit ? page[^1].Id : null);
+        return ToPage(files, limit);
     }
 
     public async Task<FileDownload?> DownloadAsync(
@@ -77,18 +85,138 @@ public sealed class FileManager(
         }
 
         var file = await index.FindAsync(record.Id, fileId, cancellationToken);
-        if (file is null)
+        if (file is null || file.DeletedAt is not null)
         {
             return null;
         }
 
-        var content = await contents.OpenAsync(file.StorageKey, cancellationToken);
+        var content = await contents.OpenAsync(file.StorageKey, file.Path, cancellationToken);
         return new FileDownload(ToStoredFile(file), content);
     }
 
-    /// <summary>Returns the reason the content was refused, or null when it is stored.</summary>
-    private async Task<UploadResult?> StoreContentAsync(
-        FileRecord file, Stream content, CancellationToken cancellationToken)
+    public async Task<bool> DeleteAsync(
+        UserIdentity user, Guid fileId, CancellationToken cancellationToken = default)
+    {
+        var (record, file) = await FindAsync(user, fileId, cancellationToken);
+        if (record is null || file is null || file.ErasedAt is not null)
+        {
+            return false;
+        }
+
+        if (file.DeletedAt is null)
+        {
+            await index.MarkDeletedAsync(record.Id, fileId, timeProvider.GetUtcNow(), cancellationToken);
+        }
+
+        return true;
+    }
+
+    public async Task<FilePage?> ListDeletedAsync(
+        UserIdentity user, Guid? after, int limit, CancellationToken cancellationToken = default)
+    {
+        var record = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
+        if (record is null)
+        {
+            return after is null ? new FilePage([], null) : null;
+        }
+
+        if (after is { } afterId && await index.FindAsync(record.Id, afterId, cancellationToken) is null)
+        {
+            return null;
+        }
+
+        var files = await index.ListDeletedAsync(record.Id, after, limit + 1, cancellationToken);
+        return ToPage(files, limit);
+    }
+
+    public async Task<bool> RestoreAsync(
+        UserIdentity user, Guid fileId, CancellationToken cancellationToken = default)
+    {
+        var (record, file) = await FindAsync(user, fileId, cancellationToken);
+        if (record is null || file is null || file.ErasedAt is not null)
+        {
+            return false;
+        }
+
+        // Fails when an erase got there first.
+        return file.DeletedAt is null || await index.RestoreAsync(record.Id, fileId, cancellationToken);
+    }
+
+    public async Task<bool> EraseAsync(
+        UserIdentity user, Guid fileId, CancellationToken cancellationToken = default)
+    {
+        var (record, file) = await FindAsync(user, fileId, cancellationToken);
+        if (record is null || file is null || file.DeletedAt is null)
+        {
+            return false;
+        }
+
+        // Marked first, so that nothing can restore a file whose content is going. When it was restored meanwhile,
+        // it is left alone.
+        if (file.ErasedAt is null
+            && !await index.MarkErasedAsync(record.Id, fileId, timeProvider.GetUtcNow(), cancellationToken))
+        {
+            return false;
+        }
+
+        // Not cancellable: the file is already marked, so finish even if the client has gone.
+        await contents.EraseAsync(file.StorageKey, file.Path, CancellationToken.None);
+        return true;
+    }
+
+    public async Task EmptyBinAsync(UserIdentity user, CancellationToken cancellationToken = default)
+    {
+        var record = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
+        if (record is null)
+        {
+            return;
+        }
+
+        IReadOnlyList<FileRecord> files;
+        do
+        {
+            files = await index.ListDeletedAsync(record.Id, null, BinBatch, cancellationToken);
+            foreach (var file in files)
+            {
+                if (await index.MarkErasedAsync(
+                    record.Id, file.PublicId, timeProvider.GetUtcNow(), cancellationToken))
+                {
+                    await contents.EraseAsync(file.StorageKey, file.Path, CancellationToken.None);
+                }
+            }
+        }
+        while (files.Count == BinBatch);
+    }
+
+    public async Task EraseExpiredAsync(CancellationToken cancellationToken = default)
+    {
+        var now = timeProvider.GetUtcNow();
+        await index.MarkExpiredErasedAsync(now - retention.Period, now, cancellationToken);
+        foreach (var erased in await index.ListErasedAsync(cancellationToken))
+        {
+            try
+            {
+                await contents.EraseAsync(erased.StorageKey, erased.Path, cancellationToken);
+            }
+            catch (IOException exception)
+            {
+                logger.LogWarning(exception, "Could not erase deleted content {StorageKey}.", erased.StorageKey);
+            }
+        }
+    }
+
+    private async Task<(UserRecord? User, FileRecord? File)> FindAsync(
+        UserIdentity user, Guid fileId, CancellationToken cancellationToken)
+    {
+        var record = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
+        return record is null
+            ? (null, null)
+            : (record, await index.FindAsync(record.Id, fileId, cancellationToken));
+    }
+
+    /// <summary>Returns the reason the content was refused, or the path where it is stored.</summary>
+    private async Task<(UploadResult? Refused, string? Path)> StoreContentAsync(
+        FileRecord file, LibraryPlace place, Stream content, CancellationToken cancellationToken)
     {
         var stored = false;
         try
@@ -96,23 +224,24 @@ public sealed class FileManager(
             var staged = await contents.StageAsync(file.StorageKey, content, file.SizeBytes, cancellationToken);
             if (staged.Length != file.SizeBytes || !staged.Sha256.AsSpan().SequenceEqual(file.Sha256))
             {
-                return new UploadResult(UploadOutcome.ContentMismatch);
+                return (new UploadResult(UploadOutcome.ContentMismatch), null);
             }
 
-            await contents.CommitAsync(file.StorageKey, cancellationToken);
+            var path = await contents.CommitAsync(
+                file.StorageKey, place.Folder, place.FileName, cancellationToken);
             stored = true;
-            return null;
+            return (null, path);
         }
         catch (StorageFullException)
         {
             logger.LogError("Upload refused: the file storage is full.");
-            return new UploadResult(UploadOutcome.ServerStorageFull);
+            return (new UploadResult(UploadOutcome.ServerStorageFull), null);
         }
         finally
         {
             if (!stored)
             {
-                await UndoContentAsync(file.StorageKey);
+                await UndoContentAsync(file.StorageKey, null);
             }
         }
     }
@@ -128,7 +257,7 @@ public sealed class FileManager(
         }
         catch (DataStoreException)
         {
-            await UndoContentIfUnusedAsync(userId, file.StorageKey);
+            await UndoContentIfUnusedAsync(userId, file);
             throw;
         }
 
@@ -137,7 +266,7 @@ public sealed class FileManager(
             return new UploadResult(UploadOutcome.Created, ToStoredFile(file));
         }
 
-        await UndoContentAsync(file.StorageKey);
+        await UndoContentAsync(file.StorageKey, file.Path);
         if (outcome == AddFileOutcome.LimitReached)
         {
             return new UploadResult(UploadOutcome.UserLimitReached, LimitBytes: userLimit);
@@ -152,8 +281,9 @@ public sealed class FileManager(
 
     // The failed call may still have saved the file. Deleting its content then would lose data, so an unused file is
     // left behind when the index cannot confirm.
-    private async Task UndoContentIfUnusedAsync(long userId, Guid storageKey)
+    private async Task UndoContentIfUnusedAsync(long userId, FileRecord file)
     {
+        var storageKey = file.StorageKey;
         try
         {
             if (await index.IsContentInUseAsync(userId, storageKey, CancellationToken.None))
@@ -167,15 +297,15 @@ public sealed class FileManager(
             return;
         }
 
-        await UndoContentAsync(storageKey);
+        await UndoContentAsync(storageKey, file.Path);
     }
 
     // A failed cleanup only wastes space, so it must not hide the result or the original error.
-    private async Task UndoContentAsync(Guid storageKey)
+    private async Task UndoContentAsync(Guid storageKey, string? path)
     {
         try
         {
-            await contents.DeleteAsync(storageKey, CancellationToken.None);
+            await contents.DeleteAsync(storageKey, path, CancellationToken.None);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -183,11 +313,27 @@ public sealed class FileManager(
         }
     }
 
-    private static UploadResult CompareWithExisting(UploadRequest request, FileRecord existing) =>
-        existing.SizeBytes == request.Length && existing.Sha256.AsSpan().SequenceEqual(request.Sha256)
+    private UploadResult CompareWithExisting(UploadRequest request, FileRecord existing) =>
+        existing.DeletedAt is null && existing.SizeBytes == request.Length && existing.Sha256.AsSpan().SequenceEqual(request.Sha256)
             ? new UploadResult(UploadOutcome.AlreadyStored, ToStoredFile(existing))
             : new UploadResult(UploadOutcome.Conflict);
 
-    private static StoredFile ToStoredFile(FileRecord file) =>
-        new(file.PublicId, file.Name, file.ContentType, file.SizeBytes, file.Sha256, file.CreatedAt);
+    private FilePage ToPage(IReadOnlyList<FileRecord> files, int limit)
+    {
+        var page = files.Take(limit).Select(ToStoredFile).ToList();
+        return new FilePage(page, files.Count > limit ? page[^1].Id : null);
+    }
+
+    private StoredFile ToStoredFile(FileRecord file) =>
+        new(
+            file.PublicId,
+            file.Name,
+            file.ContentType,
+            file.SizeBytes,
+            file.Sha256,
+            file.CreatedAt,
+            file.TakenAt,
+            file.GroupId,
+            file.DeletedAt,
+            file.DeletedAt + retention.Period);
 }

@@ -7,6 +7,7 @@ using FreeHold.Core.Accessors.Disk;
 using FreeHold.Core.Accessors.Postgres;
 using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
+using FreeHold.Core.Engines;
 using FreeHold.Core.Managers;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
@@ -36,7 +37,11 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddFreeHoldDatabase(database);
 
         builder.Services.AddSingleton(TimeProvider.System);
+        builder.Services.AddSingleton<ILibraryPathEngine, LibraryPathEngine>();
         builder.Services.AddScoped<IFileManager, FileManager>();
+        // In this order, after a SQLite database has been created where there was none.
+        builder.Services.AddHostedService<DatabaseTablesCheck>();
+        builder.Services.AddHostedService<BinCleanup>();
 
         return builder;
     }
@@ -96,6 +101,7 @@ public static class FreeHoldSetupExtensions
     private static void AddFreeHoldStorage(this IServiceCollection services, StorageOptions storage)
     {
         services.AddSingleton(new UploadLimits(storage.MaxFileBytes, storage.MaxUserBytes));
+        services.AddSingleton(new BinRetention(TimeSpan.FromDays(storage.DeletedRetentionDays)));
         services.AddSingleton(new DiskStorageSettings(storage.RootPath, storage.MinFreeBytes));
         services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
     }

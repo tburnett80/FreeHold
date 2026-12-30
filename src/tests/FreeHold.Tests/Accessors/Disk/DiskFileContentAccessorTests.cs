@@ -30,11 +30,11 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         using var content = new MemoryStream(bytes);
 
         var staged = await _accessor.StageAsync(_key, content, size, TestContext.CancellationToken);
-        await _accessor.CommitAsync(_key, TestContext.CancellationToken);
+        await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
 
         Assert.AreEqual(size, staged.Length);
         Assert.AreSequenceEqual(SHA256.HashData(bytes), staged.Sha256);
-        await using var stored = await _accessor.OpenAsync(_key, TestContext.CancellationToken);
+        await using var stored = await _accessor.OpenAsync(_key, "1/2030/01/a.jpg", TestContext.CancellationToken);
         using var copy = new MemoryStream();
         await stored.CopyToAsync(copy, TestContext.CancellationToken);
         Assert.AreSequenceEqual(bytes, copy.ToArray());
@@ -47,7 +47,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         await StageAsync([1, 2, 3]);
 
         await Assert.ThrowsAsync<IOException>(
-            async () => await _accessor.OpenAsync(_key, TestContext.CancellationToken));
+            async () => await _accessor.OpenAsync(_key, "1/2030/01/a.jpg", TestContext.CancellationToken));
     }
 
     [TestMethod]
@@ -95,7 +95,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         }
         finally
         {
-            await accessor.DeleteAsync(_key, CancellationToken.None);
+            await accessor.DeleteAsync(_key, null, CancellationToken.None);
             File.Delete(Path.Combine(smallDisk, "other"));
         }
     }
@@ -118,10 +118,11 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         await StageAsync([1, 2, 3]);
         if (committed)
         {
-            await _accessor.CommitAsync(_key, TestContext.CancellationToken);
+            await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
         }
 
-        await _accessor.DeleteAsync(_key, TestContext.CancellationToken);
+        await _accessor.DeleteAsync(
+            _key, committed ? "1/2030/01/a.jpg" : null, TestContext.CancellationToken);
 
         Assert.IsEmpty(StoredFiles());
     }
@@ -129,9 +130,161 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     [TestMethod]
     public async Task DeleteAsync_NothingStored_DoesNothing()
     {
-        await _accessor.DeleteAsync(_key, TestContext.CancellationToken);
+        await _accessor.DeleteAsync(_key, "1/2030/01/a.jpg", TestContext.CancellationToken);
 
         Assert.IsEmpty(StoredFiles());
+    }
+
+    [TestMethod]
+    [DataRow("a.jpg")]
+    [DataRow("A.JPG")]
+    public async Task CommitAsync_NameTaken_AddsANumberAndKeepsBoth(string first)
+    {
+        var paths = new List<string>();
+        foreach (var (name, value) in new[] { (first, (byte)1), ("a.jpg", (byte)2), ("a.jpg", (byte)3) })
+        {
+            var key = Guid.NewGuid();
+            using var content = new MemoryStream([value]);
+            await _accessor.StageAsync(key, content, 1, TestContext.CancellationToken);
+            paths.Add(await _accessor.CommitAsync(key, "1/2030/01", name, TestContext.CancellationToken));
+        }
+
+        Assert.AreSequenceEqual(
+            new[] { $"1/2030/01/{first}", "1/2030/01/a (2).jpg", "1/2030/01/a (3).jpg" }, paths);
+        Assert.AreSequenceEqual(
+            new byte[] { 1, 2, 3 },
+            paths.Select(p => File.ReadAllBytes(Path.Combine(_root, "library", p))[0]).ToArray());
+    }
+
+    [TestMethod]
+    public async Task CommitAsync_SameNameAtTheSameTime_KeepsEveryFile()
+    {
+        var keys = Enumerable.Range(0, 16).Select(_ => Guid.NewGuid()).ToList();
+        foreach (var key in keys)
+        {
+            using var content = new MemoryStream([1]);
+            await _accessor.StageAsync(key, content, 1, TestContext.CancellationToken);
+        }
+
+        var paths = await Task.WhenAll(keys.Select(key => Task.Run(
+            () => _accessor.CommitAsync(key, "1/2030/01", "a.jpg", TestContext.CancellationToken))));
+
+        Assert.HasCount(16, paths.Distinct().ToList());
+        Assert.HasCount(16, StoredFiles());
+    }
+
+    [TestMethod]
+    [DataRow("../x", "a.jpg")]
+    [DataRow("1", "../../a.jpg")]
+    [DataRow("/etc", "a.jpg")]
+    public async Task CommitAsync_PathLeadingOutOfTheLibrary_IsRefused(string folder, string name)
+    {
+        await StageAsync([1]);
+
+        await Assert.ThrowsExactlyAsync<InvalidOperationException>(
+            () => _accessor.CommitAsync(_key, folder, name, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task OpenAsync_ContentStoredBeforeTheLibrary_IsStillFound()
+    {
+        var name = _key.ToString("N");
+        var folder = Directory.CreateDirectory(Path.Combine(_root, "content", name[..2]));
+        await File.WriteAllBytesAsync(Path.Combine(folder.FullName, name), [4, 5], TestContext.CancellationToken);
+
+        await using var stored = await _accessor.OpenAsync(_key, null, TestContext.CancellationToken);
+
+        Assert.AreEqual(2, stored.Length);
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task LibraryFailure_Reported_LeavesOutTheUsersFileName(bool storing)
+    {
+        const string name = "holiday.jpg";
+        await StageAsync([1]);
+        var library = Directory.CreateDirectory(Path.Combine(_root, "library", "1")).FullName;
+        // A file where the month's folder belongs.
+        await File.WriteAllBytesAsync(Path.Combine(library, "2030"), [1], TestContext.CancellationToken);
+
+        var failure = await Assert.ThrowsExactlyAsync<IOException>(() => storing
+            ? _accessor.CommitAsync(_key, "1/2030", name, TestContext.CancellationToken)
+            : _accessor.OpenAsync(_key, $"1/2030/{name}", TestContext.CancellationToken));
+
+        Assert.DoesNotContain("holiday", failure.ToString());
+    }
+
+    [TestMethod]
+    [DataRow("1/2030/01/a.jpg")]
+    [DataRow(null)]
+    public async Task EraseAsync_StoredContent_FreesItsSpaceAndKeepsARecord(string? path)
+    {
+        var name = _key.ToString("N");
+        var file = path is null
+            ? Path.Combine(_root, "content", name[..2], name)
+            : Path.Combine(_root, "library", path);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await File.WriteAllBytesAsync(file, [1, 2, 3], TestContext.CancellationToken);
+
+        await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
+
+        var record = Assert.ContainsSingle(StoredFiles());
+        Assert.AreEqual(Path.Combine(_root, "erased", name), record);
+        Assert.AreEqual(0, new FileInfo(record).Length);
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_Repeated_LeavesANewerFileInTheSamePlace()
+    {
+        await StageAsync([1]);
+        var path = await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
+        await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
+        var newer = Guid.NewGuid();
+        using var content = new MemoryStream([2]);
+        await _accessor.StageAsync(newer, content, 1, TestContext.CancellationToken);
+        Assert.AreEqual(path, await _accessor.CommitAsync(newer, "1/2030/01", "a.jpg", TestContext.CancellationToken));
+
+        await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
+
+        Assert.IsTrue(File.Exists(Path.Combine(_root, "library", path)));
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_StoppedAfterMovingTheContent_FinishesNextTime()
+    {
+        var erased = Directory.CreateDirectory(Path.Combine(_root, "erased")).FullName;
+        var record = Path.Combine(erased, _key.ToString("N"));
+        await File.WriteAllBytesAsync(record, [1, 2, 3], TestContext.CancellationToken);
+
+        await _accessor.EraseAsync(_key, "1/2030/01/a.jpg", TestContext.CancellationToken);
+
+        Assert.AreEqual(0, new FileInfo(record).Length);
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_WhileBeingDownloaded_TheDownloadStillGetsEverything()
+    {
+        await StageAsync([1, 2, 3]);
+        var path = await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
+        await using var download = await _accessor.OpenAsync(_key, path, TestContext.CancellationToken);
+
+        await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
+
+        using var copy = new MemoryStream();
+        await download.CopyToAsync(copy, TestContext.CancellationToken);
+        Assert.AreSequenceEqual(new byte[] { 1, 2, 3 }, copy.ToArray());
+    }
+
+    [TestMethod]
+    public async Task EraseAsync_Failing_LeavesOutTheUsersFileName()
+    {
+        await File.WriteAllBytesAsync(Path.Combine(_root, "erased"), [1], TestContext.CancellationToken);
+
+        var failure = await Assert.ThrowsExactlyAsync<IOException>(
+            () => _accessor.EraseAsync(_key, "1/2030/01/holiday.jpg", TestContext.CancellationToken));
+
+        Assert.DoesNotContain("holiday", failure.ToString());
     }
 
     private async Task StageAsync(byte[] bytes)

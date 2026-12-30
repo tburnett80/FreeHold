@@ -58,6 +58,10 @@ public sealed class StorageOptions
     [Range(1, long.MaxValue)]
     public long MaxUserBytes { get; set; } = 10 * Gibibyte;
 
+    /// <summary>How many days a deleted file stays in the bin before it is erased.</summary>
+    [Range(1, 3650)]
+    public int DeletedRetentionDays { get; set; } = 30;
+
     /// <summary>Uploads that would leave less free disk space than this are refused.</summary>
     [Range(0, long.MaxValue)]
     public long MinFreeBytes { get; set; } = 1 * Gibibyte;
