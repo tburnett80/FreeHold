@@ -270,12 +270,19 @@ public sealed class FileManager(
             stored = true;
             return (null, path);
         }
+        catch (UploadStalledException)
+        {
+            logger.LogWarning("Upload of file {FileId} given up: it stopped arriving or was taken over.", file.PublicId);
+            return (new UploadResult(UploadOutcome.Stalled), null);
+        }
         catch (UploadInProgressException)
         {
+            logger.LogInformation("Upload of file {FileId} refused: it is still being received.", file.PublicId);
             return (new UploadResult(UploadOutcome.UploadInProgress), null);
         }
         catch (OffsetMismatchException exception)
         {
+            logger.LogInformation("Upload of file {FileId} refused: wrong offset.", file.PublicId);
             return (new UploadResult(UploadOutcome.OffsetMismatch, OffsetBytes: exception.Received), null);
         }
         catch (StorageFullException)

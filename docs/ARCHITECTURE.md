@@ -102,7 +102,10 @@ An upload runs in this order, so a listed file always has its content:
 
 - Without the header, or with 0, an upload starts again.
 - A wrong offset is refused with 409 `offset_mismatch`, which gives the right one.
-- While one request is receiving a file, another that continues it is refused with 409 `upload_in_progress`. One that sends the whole file is received apart and cannot be continued. One server process is assumed.
+- A lost connection often stays open on the server. So a request that continues from where the upload now stands takes it over: the older one is stopped, and the newer one waits for it to let go before writing. At another offset it is refused with 409 `upload_in_progress`.
+- A request that sends the whole file while another is receiving it is received apart and cannot be continued.
+- An upload that sends nothing for 60 seconds is given up with 408 `upload_stalled`, keeping what arrived. Kestrel's minimum data rate does not do this: it is an average over the whole request.
+- One server process is assumed.
 - For a file that is already stored, the offset is its size.
 - An incomplete upload is removed `Storage__IncompleteUploadRetentionDays` (7) after its last byte, by the clean-up that empties the bin. It does not count towards the user's limit, only towards the free disk space that must remain.
 - The header names follow the IETF resumable upload draft, but the protocol is FreeHold's own.

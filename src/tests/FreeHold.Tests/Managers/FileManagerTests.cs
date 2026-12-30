@@ -580,6 +580,17 @@ public sealed class FileManagerTests
     }
 
     [TestMethod]
+    public async Task UploadAsync_StoppedArriving_IsReportedAndNothingAdded()
+    {
+        SetStageFailure(new UploadStalledException());
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Stalled, result.Outcome);
+        VerifyNothingAdded();
+    }
+
+    [TestMethod]
     public async Task UploadAsync_AlreadyBeingReceived_IsReported()
     {
         SetStageFailure(new UploadInProgressException());
