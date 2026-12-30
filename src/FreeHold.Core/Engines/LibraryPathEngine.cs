@@ -25,10 +25,17 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
         ["CON", "PRN", "AUX", "NUL", .. Enumerable.Range(0, 10).SelectMany(i => new[] { $"COM{i}", $"LPT{i}" })],
         StringComparer.OrdinalIgnoreCase);
 
+    public LibraryPlace PlaceEncrypted(long userId, Guid name)
+    {
+        var text = name.ToString("N", CultureInfo.InvariantCulture);
+        return new LibraryPlace(
+            string.Create(CultureInfo.InvariantCulture, $"{userId}/{text[..2]}"), $"{text}.age", false);
+    }
+
     public LibraryPlace Place(long userId, DateTimeOffset? takenAt, string name, string? folder = null)
     {
         var chosen = folder is not null;
-        folder ??= takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : "Undated";
+        folder ??= DateFolder(takenAt);
 
         var safe = SafeName(name);
 
@@ -62,6 +69,18 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
         var last = path.LastIndexOf('/');
         return last > first ? path[(first + 1)..last] : "";
     }
+
+    public string? ChosenFolder(string path, DateTimeOffset? takenAt)
+    {
+        // Files stored before the library have none. "undated" in another case is the same folder.
+        var folder = FolderOf(path);
+        return folder.Length == 0 || string.Equals(folder, DateFolder(takenAt), StringComparison.OrdinalIgnoreCase)
+            ? null
+            : folder;
+    }
+
+    private static string DateFolder(DateTimeOffset? takenAt) =>
+        takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : "Undated";
 
     private static bool IsFolderName(string name) =>
         name.Length > 0

@@ -86,9 +86,10 @@ public sealed class DatabaseIntegrationTests : IDisposable
             connection,
             null,
             """
-            INSERT INTO users (issuer, subject, storage_limit_bytes, created_at)
-            VALUES (@issuer, @subject, 123, CURRENT_TIMESTAMP)
+            INSERT INTO users (public_id, issuer, subject, status, storage_limit_bytes, created_at)
+            VALUES (@public_id, @issuer, @subject, 'approved', 123, CURRENT_TIMESTAMP)
             """,
+            ("public_id", Guid.NewGuid().ToString()),
             ("issuer", Issuer),
             ("subject", subject));
 
@@ -192,11 +193,129 @@ public sealed class DatabaseIntegrationTests : IDisposable
         await _index.MarkDeletedAsync(user, old.PublicId, cutoff, Token);
         await _index.MarkDeletedAsync(user, recent.PublicId, cutoff.AddSeconds(1), Token);
 
-        await _index.MarkExpiredErasedAsync(cutoff, cutoff.AddDays(30), Token);
+        await _index.MarkExpiredErasedAsync(user, cutoff, cutoff.AddDays(30), Token);
 
         Assert.AreEqual(cutoff.AddDays(30), (await _index.FindAsync(user, old.PublicId, Token))?.ErasedAt);
         Assert.IsNull((await _index.FindAsync(user, recent.PublicId, Token))?.ErasedAt);
         Assert.AreEqual(6, await _index.GetUsedBytesAsync(user, Token));
+    }
+
+    [TestMethod]
+    public async Task Files_NotEncrypted_AreRefusedOnceTheUserHasAKey()
+    {
+        var user = await NewUserAsync();
+        Assert.AreEqual(TurnOnOutcome.Stored, (await _users.TurnOnEncryptionAsync(user, "age1key", Token)).Outcome);
+
+        Assert.AreEqual(AddFileOutcome.EncryptionRequired, await _index.AddAsync(user, NewFile(1), 100, Token));
+        Assert.AreEqual(
+            AddFileOutcome.WrongKey,
+            await _index.AddAsync(user, NewFile(1) with { EncryptionKey = "age1other" }, 100, Token));
+        Assert.AreEqual(
+            AddFileOutcome.Added,
+            await _index.AddAsync(user, NewFile(1) with { EncryptionKey = "age1key" }, 100, Token));
+    }
+
+    [TestMethod]
+    public async Task TurnOn_WithFiles_NeedsTheirTagsThenStartsConverting()
+    {
+        var user = await NewUserAsync();
+        var file = NewFile(1);
+        await _index.AddAsync(user, file, 100, Token);
+
+        var refused = await _users.TurnOnEncryptionAsync(user, "age1key", Token);
+        await _index.SetContentTagAsync(user, file.PublicId, "tag", "age1key", Token);
+        var started = await _users.TurnOnEncryptionAsync(user, "age1key", Token);
+
+        Assert.AreEqual((TurnOnOutcome.TagsMissing, 1L), (refused.Outcome, refused.Missing));
+        Assert.AreEqual(TurnOnOutcome.Converting, started.Outcome);
+        var key = "age1key";
+        Assert.IsFalse(await _users.SetEncryptionAsync(
+            user, EncryptionState.Signing, EncryptionState.On, key, null, Token));
+        Assert.IsTrue(await _users.SetEncryptionAsync(
+            user, EncryptionState.Converting, EncryptionState.On, key, null, Token));
+    }
+
+    [TestMethod]
+    public async Task Files_ContentAndThumbnailSwitch_OnlyFromWhatWasExpected()
+    {
+        var user = await NewUserAsync();
+        var file = NewFile(1) with { Path = "1/a" };
+        await _index.AddAsync(user, file, 100, Token);
+        var first = new ThumbnailDetails(Guid.NewGuid(), null, null, null);
+        var second = new ThumbnailDetails(Guid.NewGuid(), "k", "c", new byte[32]);
+
+        Assert.IsTrue(await _index.SetThumbnailAsync(user, file.PublicId, first, null, Token));
+        Assert.IsFalse(await _index.SetThumbnailAsync(user, file.PublicId, second, Guid.NewGuid(), Token));
+        await _index.ClearReplacedAsync(user, file.PublicId, Token);
+        Assert.IsTrue(await _index.SetThumbnailAsync(user, file.PublicId, second, first.Id, Token));
+        Assert.IsTrue(await _index.SetThumbnailCodeAsync(user, file.PublicId, new byte[32], "d", Token));
+        await _index.ClearReplacedAsync(user, file.PublicId, Token);
+        Assert.IsFalse(await _index.ClearThumbnailAsync(user, file.PublicId, first.Id, Token));
+        Assert.IsTrue(await _index.ClearThumbnailAsync(user, file.PublicId, second.Id, Token));
+        var bare = await _index.FindAsync(user, file.PublicId, Token);
+        Assert.AreEqual((null, second.Id), (bare!.Thumbnail, bare.ReplacedThumbnailId));
+        await _index.ClearReplacedAsync(user, file.PublicId, Token);
+        Assert.IsTrue(await _index.SetThumbnailAsync(user, file.PublicId, second with { Code = "d" }, null, Token));
+        Assert.IsFalse(await _index.SwitchContentAsync(user, file with { Path = "1/b" }, "1/x", Token));
+        Assert.IsTrue(await _index.SwitchContentAsync(
+            user, file with { Path = "1/b", EncryptionKey = "k" }, "1/a", Token));
+
+        var stored = await _index.FindAsync(user, file.PublicId, Token);
+        Assert.AreEqual(("1/b", "1/a", "k", "d"),
+            (stored!.Path, stored.ReplacedPath, stored.EncryptionKey, stored.Thumbnail!.Code));
+        Assert.ContainsSingle(await _index.ListAllAsync(user, Token));
+        // Only what was stored unencrypted has details to remove.
+        var plain = NewFile(1) with { Name = "private.jpg" };
+        var other = await NewUserAsync();
+        await _index.AddAsync(other, plain, 100, Token);
+        await _index.MarkDeletedAsync(other, plain.PublicId, DateTimeOffset.UtcNow, Token);
+        await _index.MarkErasedAsync(other, plain.PublicId, DateTimeOffset.UtcNow, Token);
+        await _index.ScrubErasedAsync(other, Token);
+        var scrubbed = (await _index.FindAsync(other, plain.PublicId, Token))!;
+        Assert.AreEqual(("", new string('0', 64)), (scrubbed.Name, Convert.ToHexStringLower(scrubbed.Sha256)));
+    }
+
+    [TestMethod]
+    public async Task Records_KeptVersionsAndErasing_Work()
+    {
+        var user = await NewUserAsync();
+        var records = TestDatabase.CreateRecordAccessor(_database);
+        var when = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var row = new RecordRow("contacts", Guid.NewGuid(), 0, when, when, Guid.NewGuid(), 10, null, null);
+        var added = await records.SaveAsync(user, row, null, null, 100, Token);
+        var keep = new RecordVersionRow(
+            Guid.NewGuid(), "contacts", row.Id, when, when, row.ContentId, 10, null, null, null);
+        var next = row with { ContentId = Guid.NewGuid() };
+
+        Assert.AreEqual(
+            RecordSaveOutcome.Changed, (await records.SaveAsync(user, next, 99, keep, 100, Token)).Outcome);
+        Assert.AreEqual(
+            RecordSaveOutcome.LimitReached, (await records.SaveAsync(user, next, added.Version, keep, 15, Token))
+                .Outcome);
+        var kept = await records.SaveAsync(user, next, added.Version, keep, 100, Token);
+
+        Assert.AreEqual(RecordSaveOutcome.Saved, kept.Outcome);
+        Assert.AreEqual(20, await _index.GetUsedBytesAsync(user, Token));
+        Assert.ContainsSingle(await records.ListChangesAsync(user, "contacts", 0, 10, Token));
+        Assert.ContainsSingle(await records.ListVersionsAsync(user, Token));
+        var version = keep with { ContentId = Guid.NewGuid(), EncryptionKey = "k" };
+        Assert.IsTrue(await records.UpdateVersionAsync(user, version, keep.ContentId, Token));
+        await records.ClearReplacedAsync(user, keep.ContentId, Token);
+        Assert.IsTrue(await records.EraseVersionAsync(user, "contacts", keep.EntryId, when, Token));
+
+        var changed = next with { ContentId = Guid.NewGuid() };
+        Assert.IsTrue(await records.UpdateAsync(user, changed, next.ContentId, Token));
+        await records.ClearReplacedAsync(user, next.ContentId, Token);
+        Assert.IsFalse(await records.EraseAsync(user, "contacts", row.Id, when, Token));
+        var deleted = changed with { DeletedAt = when };
+        await records.SaveAsync(user, deleted, kept.Version, null, 100, Token);
+        Assert.IsTrue(await records.EraseAsync(user, "contacts", row.Id, when, Token));
+        await records.EraseExpiredAsync(user, when, when, Token);
+        await records.EraseAllAsync(user, when, Token);
+
+        Assert.AreEqual(0, await _index.GetUsedBytesAsync(user, Token));
+        Assert.AreEqual(
+            changed.ContentId, (await records.FindAsync(user, "contacts", row.Id, Token))!.ReplacedContentId);
     }
 
     [TestMethod]
@@ -302,8 +421,9 @@ public sealed class DatabaseIntegrationTests : IDisposable
             connection,
             unfinished,
             """
-            INSERT INTO files (user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at)
-            VALUES (@user_id, @public_id, @storage_key, 'a', 'text/plain', 1, 'x', CURRENT_TIMESTAMP)
+            INSERT INTO files (
+                user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at)
+            VALUES (@user_id, @public_id, @storage_key, 'a', 'text/plain', 1, '0000000000000000000000000000000000000000000000000000000000000000', CURRENT_TIMESTAMP)
             """,
             ("user_id", user),
             ("public_id", file.PublicId.ToString()),
@@ -324,9 +444,9 @@ public sealed class DatabaseIntegrationTests : IDisposable
     [TestMethod]
     [DataRow("DELETE FROM files WHERE 1 = 0")]
     [DataRow("DELETE FROM users WHERE 1 = 0")]
-    [DataRow("UPDATE files SET name = 'x' WHERE 1 = 0")]
+    [DataRow("UPDATE files SET storage_key = 'x' WHERE 1 = 0")]
     [DataRow("UPDATE users SET subject = 'x' WHERE 1 = 0")]
-    [DataRow("UPDATE files SET path = 'x' WHERE 1 = 0")]
+    [DataRow("UPDATE files SET group_id = 'x' WHERE 1 = 0")]
     [DataRow("DROP TABLE files")]
     [DataRow("CREATE TABLE extra (id INTEGER)")]
     public async Task ServerAccount_BeyondItsRights_IsDenied(string sql)

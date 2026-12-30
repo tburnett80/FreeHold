@@ -12,7 +12,12 @@ public interface IThumbnailManager
     Task<ThumbnailOutcome> SaveAsync(ThumbnailUpload upload, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Removes a file's thumbnail and keeps the file. False when the user has no such file, or it has no thumbnail.
+    /// </summary>
+    Task<bool> DeleteAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Returns null when the user has no such file, or it has no thumbnail. The caller disposes the stream.
     /// </summary>
-    Task<Stream?> OpenAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);
+    Task<ThumbnailDownload?> OpenAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);
 }

@@ -88,6 +88,13 @@ internal static class TestDatabase
         _ => new PostgresFileIndexAccessor(database),
     };
 
+    public static IRecordAccessor CreateRecordAccessor(DbDataSource database) => Provider switch
+    {
+        DatabaseProvider.Sqlite => new SqliteRecordAccessor(database),
+        DatabaseProvider.SqlServer => new SqlServerRecordAccessor(database),
+        _ => new PostgresRecordAccessor(database),
+    };
+
     /// <summary>Whether the database refused a statement because the account lacks the right.</summary>
     public static bool IsPermissionDenied(DbException exception) => exception switch
     {

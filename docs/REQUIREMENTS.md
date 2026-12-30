@@ -36,7 +36,7 @@ Android may support more than iPhone. Each app supports what its platform permit
 - **R3.** Contacts and calendars sync across all of a user's devices, including between iPhone and Android.
 - **R4.** When a device connects, the user can pull contacts from the server and add contacts found only on the device to the server.
 - **R5.** A user can restore their data to a new device.
-- **R18.** When two devices change the same contact or calendar entry, the last update wins. The overwritten version is not kept.
+- **R18.** When two devices change the same contact or calendar entry, the last one to sync wins. The version it replaced is kept in Recently deleted, for as long as other deleted items.
 - **R19.** When a device first connects, identical contacts are merged automatically and the user reviews near matches.
 
 ## Deletes
@@ -63,20 +63,19 @@ Android may support more than iPhone. Each app supports what its platform permit
 
 ## Encryption and keys
 
-- **R10.** Encryption is off unless the user sets up a key pair during onboarding. In the first release it cannot be turned on or off later, and the app says so when the user chooses.
+- **R10.** Encryption is off unless the user turns it on, at onboarding or later. It cannot be turned off again. Turning it on for an account with data encrypts what the server already holds, one item at a time, without the phone uploading it again, and carries on after an interruption. An unencrypted copy is erased only once the encrypted one is safely stored.
 - **R11.** The app can create the key pair, or the user can import their own.
-- **R12.** With encryption on, the phone encrypts data before sending it and decrypts it after receiving it. The server behaves the same whether encryption is on or off.
-- **R13.** Only the owner holds the private key. It is never sent to the server, and FreeHold cannot recover it or the data it protects.
+- **R12.** With encryption on, the phone encrypts data before sending it and decrypts it after receiving it. The server cannot read it, and keeps no file names, dates, types, folders or checksums of the plain content: files get random names, with their details in an encrypted file beside them. The one time the server encrypts anything is when encryption is turned on for data it already holds, which needs only the public key.
+- **R13.** Only the owner holds the private key. It is never sent to the server, not even encrypted, and FreeHold cannot recover it or the data it protects. The owner can replace their key: their device rewrites only the small header of each item, so nothing is uploaded again, and can cancel until it has finished.
 - **R14.** The app tells users to back up their private key securely, and that losing it means losing access to their encrypted data.
 - **R15.** The server may store the user's public key, so a phone can fetch it when pairing.
 - **R16.** Before using a public key from the server, the phone checks that it matches the user's private key. Otherwise a dishonest or compromised server could supply its own key and read the data.
 - **R17.** While encryption is off, the app states plainly that whoever runs the server can read the user's data.
 - **R25.** To use another device, the user imports their backup of the private key.
 - **R26.** Encrypted data uses the open `age` format, so users can decrypt it with standard tools, without FreeHold.
+- **R31.** A user can rebuild their files, under their own names and folders, from the server's storage and their private key alone.
 
-## Later phase: changing encryption
-
-Users will be able to turn encryption on or off for an existing account. A separate worker process, acting as a client, will download, convert and re-upload the data. Turning it on needs only the stored public key. Turning it off needs the private key, which R13 keeps off the server, so where that work runs must be settled in design.
+No outside expert has audited FreeHold's encryption. It is a free, open-source hobby project and no paid review is planned.
 
 ## Nice to have
 
@@ -91,5 +90,5 @@ Not part of the first release.
 
 ## Open questions
 
-1. How long is a removed user's data kept before it is deleted?
+1. How long is a removed user's data kept before it is deleted? The server keeps it 30 days unless its settings say otherwise *(proposed)*.
 2. Will the server ever create files for a user? If so, it could encrypt them with the user's public key.

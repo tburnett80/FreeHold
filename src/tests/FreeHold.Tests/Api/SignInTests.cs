@@ -78,6 +78,8 @@ public sealed class SignInTests
         using var server = new TestServer();
 
         Assert.AreEqual(expected, await ListAsync(server, token));
+        // Only the clean-up, which belongs to no request, has asked about users.
+        server.Users.Verify(u => u.ListAsync(It.IsAny<CancellationToken>()), Times.AtMostOnce);
         server.Users.VerifyNoOtherCalls();
     }
 

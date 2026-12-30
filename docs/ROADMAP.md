@@ -4,7 +4,19 @@ Read when deciding what to build next or whether something belongs in the curren
 
 The order of work, not dates. Requirement numbers refer to `REQUIREMENTS.md`. Each phase gets its own spec when it starts; later phases stay loose until then.
 
-The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on FreeHold as their only copy: accounts created earlier cannot turn encryption on and will have to be recreated.
+Where things stand (2026-12-30):
+
+| Phase | Server | Apps |
+|---|---|---|
+| 0 Foundation | done | |
+| 1 Prove it works | done, including CI, the published image and SQLite as the default | iPhone app round trip tested on a phone; the large-video `age` trial is open |
+| 2 Administration | done | waiting and refused screens belong to the app |
+| 3 Photos and videos | done; automatic backup was built before the admin interface | automatic backup built; see the app's repository for what is left |
+| 4 Encryption | done, including turning it on later and replacing the key | see the app's repository |
+| 5 Android | nothing needed | not started |
+| 6 Contacts and calendar | the sync API is done | not started |
+
+The first release is phases 0 to 6. No outside expert has audited the encryption.
 
 ## Phase 0: Foundation
 
@@ -44,6 +56,7 @@ The first release is phases 0 to 6. Until phase 4 is done, nobody should rely on
 - Admin web interface: access requests, storage limits, user removal, storage use and server health.
 - Admin users, as many as wanted, are named in the server's settings during setup. There is no default admin account or credentials.
 - Admin rights, checked by the server on every admin request.
+- Light and dark themes.
 
 **Covers:** R21, R22, R24, R27, R28, R29.
 
@@ -74,6 +87,8 @@ Built before phase 2, because it changes how files are stored and uploaded (deci
 - Create or import a key pair, and back up the private key.
 - Encrypt on upload and decrypt on download, on the phone.
 - Restore to another device from the key backup.
+- Turning encryption on for an account that already has data, and replacing the key.
+- A script that rebuilds a user's files from the storage folder and their key.
 
 **Covers:** R10, R11, R12, R13, R14, R15, R16, R25, R26.
 
@@ -105,7 +120,8 @@ Built before phase 2, because it changes how files are stored and uploaded (deci
 In no particular order:
 
 - Other files, and backup or sync settings per folder (R2, R9).
-- Turning encryption on or off for an existing account.
+- Notes on contacts, which needs Apple's permission.
+- Review of the encryption by the community, with a private way to report problems.
 - Web client where users see their own data.
 - Sending the private key directly from one phone to another.
 

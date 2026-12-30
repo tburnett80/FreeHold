@@ -2,7 +2,7 @@
 
 Design, build and testing rules for the FreeHold server: a .NET process, run in Docker, that backs up data from mobile clients.
 
-The mobile clients live in separate repositories. The server will include an admin web interface (see `ROADMAP.md`); its rules are added here when it is designed. A web client for users' own data is a later phase.
+The mobile clients live in separate repositories. The server includes an admin web interface at `/admin/`: static files in `FreeHold.Api/wwwroot/admin/`, with no framework, build step or outside resource. It signs in at the provider from the browser (authorization code with PKCE) and calls the admin API, which checks every request. It only ever sets text as text, and has light and dark themes. A web client for users' own data is a later phase.
 
 ## Principles
 
@@ -37,9 +37,9 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 - Accessors use ADO.NET and map rows to DTOs themselves. No ORM.
 - The server never changes the schema of an existing database. It creates one only for SQLite, which has no database server to set up: when the file is missing, startup creates it from `src/FreeHold.Api/Setup/sqlite-schema.sql`. For the other databases, `../database/` holds the shared schema and data scripts, and an image per database that applies them. Change a script together with the SQL that depends on it, and keep the SQLite script and the shared one the same. An upgrade must not lose data.
 - Use standard (ANSI) SQL in scripts and Accessors, even where a vendor feature is shorter or faster. Each database still has its own Accessor classes (see `ARCHITECTURE.md`), which use vendor SQL only where the standard has no answer, such as locking a row.
-- The server's database account can only read and add rows, lock a user's row, and mark a file as deleted or erased, or restore it. It cannot delete or change tables. SQLite has no accounts, so there this is not enforced.
+- The server's database account can read and add rows, change what is set about an account and the limits, change contacts and calendar entries, and mark a file as deleted or erased, or restore it. It cannot delete rows or change tables. SQLite has no accounts, so there this is not enforced.
 - File content lives in a mounted volume, not in the database.
-- Contacts and calendar entries are stored as database records.
+- Each contact and calendar entry is stored as a file of its own, never in the photo folders; the database holds only what syncing it needs.
 
 ## Security
 
@@ -47,16 +47,17 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 - Clients authenticate with an external OpenID Connect provider. The server validates tokens and never stores passwords.
 - Use standard OIDC only, so any compliant provider works. No provider-specific code.
-- Every endpoint requires a valid token, except health and `GET /api/v1/connection`, which tells an app where to sign in.
+- Every endpoint requires a valid token, except health, the admin page's files, and `GET /api/v1/connection` and `GET /api/v1/admin/sign-in`, which say where to sign in.
+- A new user waits for an admin's approval unless `Access__RequireApproval` is false. Admins are named in the settings, by subject or verified email address; there is no default admin.
 - Users can reach only their own data.
 - A user is identified by the token's issuer and subject together.
 
 ### Encryption
 
-- Encryption is the user's choice (see `REQUIREMENTS.md`). Clients do all encryption and decryption; the server handles content the same way either way.
+- Encryption is the user's choice (see `REQUIREMENTS.md`). Clients do all decryption, and all encryption except when it is turned on for data the server already holds (`ENCRYPTION_API.md`). No private key ever reaches the server.
 - The server never receives private keys.
 - Each file or record is encrypted with its own random key, and that key is encrypted with the user's public key.
-- Metadata records whether each item is encrypted.
+- Metadata records which public key each item is encrypted to.
 - All clients use the `age` format. Before the first mobile release, a trial must show that a large video encrypted on one platform decrypts on the other, with acceptable speed and memory use.
 - No server feature may depend on reading file content (thumbnails, search, content inspection).
 - Checksums are computed over the bytes the client sends, encrypted or not.

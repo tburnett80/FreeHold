@@ -75,7 +75,43 @@ public interface IFileContentAccessor
     /// </summary>
     /// <param name="path">As returned by <see cref="CommitAsync"/>. Null for content stored before the library.</param>
     Task EraseAsync(Guid storageKey, string? path, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Makes a file in the library from what <paramref name="write"/> writes, replacing one already at the path. It is
+    /// on the disk, and so is its folder's entry, when the call ends.
+    /// </summary>
+    /// <exception cref="StorageFullException">There is no room for it.</exception>
+    Task<StagedContent> CreateAsync(
+        string path, Func<Stream, CancellationToken, Task> write, CancellationToken cancellationToken = default);
+
+    /// <summary>Content that is staged and not yet committed, to be looked at.</summary>
+    Task<Stream> OpenStagedAsync(Guid storageKey, CancellationToken cancellationToken = default);
+
+    /// <summary>Stores the details file that goes with encrypted content.</summary>
+    /// <param name="path">Of the content.</param>
+    Task WriteInfoAsync(string path, ReadOnlyMemory<byte> info, CancellationToken cancellationToken = default);
+
+    /// <summary>Null when there is none.</summary>
+    Task<byte[]?> ReadInfoAsync(string path, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Removes an old copy of content, its details file, and the folders that leaves empty. Does nothing if there is
+    /// none. Unlike <see cref="EraseAsync"/> it remembers nothing.
+    /// </summary>
+    Task RemoveAsync(string path, CancellationToken cancellationToken = default);
+
+    /// <summary>Gives up every upload of the user's that is still incomplete.</summary>
+    Task DiscardUploadsAsync(long userId, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes files the server was writing when it last stopped. Only for startup.</summary>
+    Task DeleteTemporaryAsync(CancellationToken cancellationToken = default);
+
+    /// <summary>The size of the disk that holds the content, and what is left of it.</summary>
+    Task<StorageSpace> GetSpaceAsync(CancellationToken cancellationToken = default);
 }
+
+/// <param name="MinFreeBytes">Uploads that would leave less than this free are refused.</param>
+public sealed record StorageSpace(long TotalBytes, long FreeBytes, long MinFreeBytes);
 
 /// <summary>What was actually written.</summary>
 public sealed record StagedContent(long Length, byte[] Sha256);

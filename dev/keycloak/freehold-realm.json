@@ -26,6 +26,29 @@
       ]
     },
     {
+      "clientId": "freehold-admin",
+      "name": "FreeHold admin page (local development and tests only)",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:5191/admin/", "http://${FREEHOLD_HOST:localhost}:5191/admin/"],
+      "webOrigins": ["http://localhost:5191", "http://${FREEHOLD_HOST:localhost}:5191"],
+      "attributes": { "pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "+" },
+      "protocolMappers": [
+        {
+          "name": "freehold-api audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "config": {
+            "included.custom.audience": "freehold-api",
+            "access.token.claim": "true",
+            "id.token.claim": "false"
+          }
+        }
+      ]
+    },
+    {
       "clientId": "other-app",
       "name": "An app whose tokens FreeHold must reject",
       "enabled": true,
@@ -41,6 +64,26 @@
       "firstName": "Test",
       "lastName": "User",
       "email": "test-user@example.test",
+      "emailVerified": true,
+      "realmRoles": ["offline_access"],
+      "credentials": [{ "type": "password", "value": "local-test-only", "temporary": false }]
+    },
+    {
+      "username": "test-user-2",
+      "enabled": true,
+      "firstName": "Second",
+      "lastName": "User",
+      "email": "test-user-2@example.test",
+      "emailVerified": true,
+      "realmRoles": ["offline_access"],
+      "credentials": [{ "type": "password", "value": "local-test-only", "temporary": false }]
+    },
+    {
+      "username": "test-admin",
+      "enabled": true,
+      "firstName": "Test",
+      "lastName": "Admin",
+      "email": "test-admin@example.test",
       "emailVerified": true,
       "realmRoles": ["offline_access"],
       "credentials": [{ "type": "password", "value": "local-test-only", "temporary": false }]

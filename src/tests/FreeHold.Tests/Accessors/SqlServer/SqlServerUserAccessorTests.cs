@@ -13,7 +13,7 @@ public sealed class SqlServerUserAccessorTests : UserAccessorTests
     public async Task GetOrCreateAsync_CreatedElsewhereMeanwhile_ReturnsThatUser()
     {
         var database = new FakeDatabase(
-            FakeDatabase.Rows(), new NpgsqlException("duplicate"), FakeDatabase.Rows([9L, null]));
+            FakeDatabase.Rows(), new NpgsqlException("duplicate"), FakeDatabase.Rows([9L, null, Guid.NewGuid().ToString(), "pending", null, null, DateTimeOffset.UnixEpoch, null, null, null, null, "subject", null, "off"]));
 
         var user = await Accessor(database).GetOrCreateAsync("issuer", "subject", TestContext.CancellationToken);
 

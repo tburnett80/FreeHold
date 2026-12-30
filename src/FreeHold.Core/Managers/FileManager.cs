@@ -11,22 +11,24 @@ public sealed class FileManager(
     IFileContentAccessor contents,
     IThumbnailAccessor thumbnails,
     ILibraryPathEngine paths,
-    UploadLimits limits,
+    IAgeEngine age,
+    IReplacedCopyEngine replaced,
+    ILimitEngine limits,
     BinRetention retention,
+    RemovedRetention removed,
+    IRecordAccessor records,
+    AccessSettings access,
     UploadRetention uploadRetention,
     TimeProvider timeProvider,
     ILogger<FileManager> logger) : IFileManager
 {
+    private const string BinaryType = "application/octet-stream";
+
     // How many files of a bin are read at a time when it is emptied.
     private const int BinBatch = 100;
 
     public async Task<UploadResult> UploadAsync(UploadRequest request, CancellationToken cancellationToken = default)
     {
-        if (request.Length > limits.MaxFileBytes)
-        {
-            return new UploadResult(UploadOutcome.FileTooLarge, LimitBytes: limits.MaxFileBytes);
-        }
-
         string? folder = null;
         if (request.Folder is not null)
         {
@@ -38,6 +40,24 @@ public sealed class FileManager(
         }
 
         var user = await users.GetOrCreateAsync(request.User.Issuer, request.User.Subject, cancellationToken);
+        if (request.Key != user.PublicKey)
+        {
+            return request.Key is null
+                ? new UploadResult(UploadOutcome.EncryptionRequired)
+                : new UploadResult(UploadOutcome.WrongKey, CurrentKey: user.PublicKey);
+        }
+
+        var encrypted = request.Key is not null;
+        if (encrypted && !await IsAgeFileAsync(request.Info, cancellationToken))
+        {
+            return new UploadResult(UploadOutcome.NotEncrypted);
+        }
+
+        var limit = await limits.GetAsync(user, cancellationToken);
+        if (request.Length > limit.MaxFileBytes)
+        {
+            return new UploadResult(UploadOutcome.FileTooLarge, LimitBytes: limit.MaxFileBytes);
+        }
 
         var existing = await index.FindAsync(user.Id, request.FileId, cancellationToken);
         if (existing is not null)
@@ -45,8 +65,14 @@ public sealed class FileManager(
             return await CompareWithExistingAsync(request, existing, cancellationToken);
         }
 
+        if (request.EditOf is { } original
+            && await index.FindAsync(user.Id, original, cancellationToken) is not { ErasedAt: null })
+        {
+            return new UploadResult(UploadOutcome.UnknownOriginal);
+        }
+
         // Checked again when the file is added. This check avoids receiving content that cannot be kept.
-        var userLimit = user.StorageLimitBytes ?? limits.MaxUserBytes;
+        var userLimit = limit.MaxUserBytes;
         var used = await index.GetUsedBytesAsync(user.Id, cancellationToken);
         if (request.Length > userLimit - used)
         {
@@ -56,15 +82,21 @@ public sealed class FileManager(
         var file = new FileRecord(
             request.FileId,
             Guid.NewGuid(),
-            request.Name,
-            request.ContentType,
+            encrypted ? "" : request.Name,
+            encrypted ? BinaryType : request.ContentType,
             request.Length,
             request.Sha256,
             timeProvider.GetUtcNow(),
-            request.TakenAt,
-            GroupId: request.GroupId);
+            encrypted ? null : request.TakenAt,
+            GroupId: request.GroupId,
+            ContentTag: request.ContentTag,
+            ContentTagKey: request.ContentTag is null ? null : request.Key,
+            EncryptionKey: request.Key,
+            EditOf: request.EditOf);
 
-        var place = paths.Place(user.Id, request.TakenAt, request.Name, folder);
+        var place = encrypted
+            ? paths.PlaceEncrypted(user.Id, file.StorageKey)
+            : paths.Place(user.Id, request.TakenAt, request.Name, folder);
         if (!await contents.IsFolderUsableAsync(place.Folder, place.Chosen, cancellationToken))
         {
             return new UploadResult(UploadOutcome.FolderUnavailable);
@@ -114,7 +146,7 @@ public sealed class FileManager(
             ? null
             : string.Create(CultureInfo.InvariantCulture, $"{record.Id}/{folder}");
         var files = await index.ListAsync(record.Id, after, limit + 1, folderPath, cancellationToken);
-        return await ToPageAsync(files, limit, cancellationToken);
+        return await ToPageAsync(files, limit, RetentionOf(record), cancellationToken);
     }
 
     public async Task<IReadOnlyList<string>> ListFoldersAsync(
@@ -155,8 +187,19 @@ public sealed class FileManager(
             return null;
         }
 
-        var content = await contents.OpenAsync(file.StorageKey, file.Path, cancellationToken);
-        return new FileDownload(await ToStoredFileAsync(file, cancellationToken), content);
+        Stream content;
+        try
+        {
+            content = await contents.OpenAsync(file.StorageKey, file.Path, cancellationToken);
+        }
+        catch (IOException)
+        {
+            // The content may have been given a new place just now.
+            file = await index.FindAsync(record.Id, fileId, cancellationToken) ?? file;
+            content = await contents.OpenAsync(file.StorageKey, file.Path, cancellationToken);
+        }
+
+        return new FileDownload(await ToStoredFileAsync(file, RetentionOf(record), cancellationToken), content);
     }
 
     public async Task<bool> DeleteAsync(
@@ -191,7 +234,7 @@ public sealed class FileManager(
         }
 
         var files = await index.ListDeletedAsync(record.Id, after, limit + 1, cancellationToken);
-        return await ToPageAsync(files, limit, cancellationToken);
+        return await ToPageAsync(files, limit, RetentionOf(record), cancellationToken);
     }
 
     public async Task<bool> RestoreAsync(
@@ -225,7 +268,7 @@ public sealed class FileManager(
         }
 
         // Not cancellable: the file is already marked, so finish even if the client has gone.
-        await EraseContentAsync(file.StorageKey, file.Path, CancellationToken.None);
+        await EraseContentAsync(record.Id, fileId, CancellationToken.None);
         return true;
     }
 
@@ -246,7 +289,7 @@ public sealed class FileManager(
                 if (await index.MarkErasedAsync(
                     record.Id, file.PublicId, timeProvider.GetUtcNow(), cancellationToken))
                 {
-                    await EraseContentAsync(file.StorageKey, file.Path, CancellationToken.None);
+                    await EraseContentAsync(record.Id, file.PublicId, CancellationToken.None);
                 }
             }
         }
@@ -265,12 +308,36 @@ public sealed class FileManager(
             logger.LogWarning(exception, "Could not remove abandoned uploads.");
         }
 
-        await index.MarkExpiredErasedAsync(now - retention.Period, now, cancellationToken);
+        foreach (var user in await users.ListAsync(cancellationToken))
+        {
+            var status = user.Status;
+            if (status is UserStatus.Removed or UserStatus.Declined && access.Names(user))
+            {
+                // Named an admin since. Their data is theirs again, also should they later not be named.
+                await users.SetStatusAsync(user.Id, UserStatus.Approved, now, cancellationToken);
+                status = UserStatus.Approved;
+            }
+
+            // A removed user's data is kept a while, so that the removal can be undone.
+            if (status == UserStatus.Removed && user.StatusChangedAt <= now - removed.Period)
+            {
+                await index.MarkAllErasedAsync(user.Id, now, cancellationToken);
+                await records.EraseAllAsync(user.Id, now, cancellationToken);
+                await RemoveReplacedAsync(user.Id, cancellationToken);
+                continue;
+            }
+
+            var cutoff = now - RetentionOf(user);
+            await index.MarkExpiredErasedAsync(user.Id, cutoff, now, cancellationToken);
+            await records.EraseExpiredAsync(user.Id, cutoff, now, cancellationToken);
+            await RemoveReplacedAsync(user.Id, cancellationToken);
+        }
+
         foreach (var erased in await index.ListErasedAsync(cancellationToken))
         {
             try
             {
-                await EraseContentAsync(erased.StorageKey, erased.Path, cancellationToken);
+                await EraseContentAsync(erased, cancellationToken);
             }
             catch (IOException exception)
             {
@@ -280,10 +347,38 @@ public sealed class FileManager(
     }
 
     // The thumbnail goes first: should it fail, the file's place is not yet free, so the next clean-up tries both again.
-    private async Task EraseContentAsync(Guid storageKey, string? path, CancellationToken cancellationToken)
+    private async Task EraseContentAsync(DeletedContent erased, CancellationToken cancellationToken)
     {
-        await thumbnails.DeleteAsync(storageKey, cancellationToken);
-        await contents.EraseAsync(storageKey, path, cancellationToken);
+        if (erased.ThumbnailId is { } thumbnail)
+        {
+            await thumbnails.DeleteAsync(thumbnail, cancellationToken);
+        }
+
+        await contents.EraseAsync(erased.StorageKey, erased.Path, cancellationToken);
+    }
+
+    // Read again, as the content may have been given a new place since the file was looked up.
+    private async Task EraseContentAsync(long userId, Guid fileId, CancellationToken cancellationToken)
+    {
+        if (await index.FindAsync(userId, fileId, cancellationToken) is { } file)
+        {
+            await EraseContentAsync(
+                new DeletedContent(file.StorageKey, file.Path, file.Thumbnail?.Id), cancellationToken);
+            await replaced.RemoveAsync(userId, file, cancellationToken);
+        }
+    }
+
+    // An old copy that could not be deleted when it was replaced is tried again here.
+    private async Task RemoveReplacedAsync(long userId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await replaced.RemoveAllAsync(userId, cancellationToken);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(exception, "Could not remove replaced copies.");
+        }
     }
 
     private async Task<(UserRecord? User, FileRecord? File)> FindAsync(
@@ -319,8 +414,29 @@ public sealed class FileManager(
                 return (new UploadResult(UploadOutcome.ContentMismatch), null);
             }
 
+            if (file.EncryptionKey is not null && !await IsStagedAgeFileAsync(file.StorageKey, cancellationToken))
+            {
+                return (new UploadResult(UploadOutcome.NotEncrypted), null);
+            }
+
             var path = await contents.CommitAsync(
                 file.StorageKey, place.Folder, place.FileName, place.Chosen, cancellationToken);
+            if (request.Info is not null)
+            {
+                try
+                {
+                    await contents.WriteInfoAsync(path, request.Info, cancellationToken);
+                    stored = true;
+                }
+                finally
+                {
+                    if (!stored)
+                    {
+                        await UndoContentAsync(file.StorageKey, path);
+                    }
+                }
+            }
+
             stored = true;
             return (null, path);
         }
@@ -375,10 +491,16 @@ public sealed class FileManager(
 
         if (outcome == AddFileOutcome.Added)
         {
-            return new UploadResult(UploadOutcome.Created, ToStoredFile(file, hasThumbnail: false));
+            return new UploadResult(UploadOutcome.Created, ToStoredFile(file, request.Info, retention.Period));
         }
 
         await UndoContentAsync(file.StorageKey, file.Path);
+        if (outcome is AddFileOutcome.EncryptionRequired or AddFileOutcome.WrongKey)
+        {
+            return new UploadResult(
+                outcome == AddFileOutcome.WrongKey ? UploadOutcome.WrongKey : UploadOutcome.EncryptionRequired);
+        }
+
         if (outcome == AddFileOutcome.LimitReached)
         {
             return new UploadResult(UploadOutcome.UserLimitReached, LimitBytes: userLimit);
@@ -418,6 +540,10 @@ public sealed class FileManager(
         try
         {
             await contents.DeleteAsync(storageKey, path, CancellationToken.None);
+            if (path is not null)
+            {
+                await contents.RemoveAsync(path, CancellationToken.None);
+            }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
@@ -428,36 +554,70 @@ public sealed class FileManager(
     private async Task<UploadResult> CompareWithExistingAsync(
         UploadRequest request, FileRecord existing, CancellationToken cancellationToken) =>
         existing.DeletedAt is null && existing.SizeBytes == request.Length && existing.Sha256.AsSpan().SequenceEqual(request.Sha256)
-            ? new UploadResult(UploadOutcome.AlreadyStored, await ToStoredFileAsync(existing, cancellationToken))
+            ? new UploadResult(
+                UploadOutcome.AlreadyStored, await ToStoredFileAsync(existing, retention.Period, cancellationToken))
             : new UploadResult(UploadOutcome.Conflict);
 
     private async Task<FilePage> ToPageAsync(
-        IReadOnlyList<FileRecord> files, int limit, CancellationToken cancellationToken)
+        IReadOnlyList<FileRecord> files, int limit, TimeSpan kept, CancellationToken cancellationToken)
     {
         var page = new List<StoredFile>();
         foreach (var file in files.Take(limit))
         {
-            page.Add(await ToStoredFileAsync(file, cancellationToken));
+            page.Add(await ToStoredFileAsync(file, kept, cancellationToken));
         }
 
         return new FilePage(page, files.Count > limit ? page[^1].Id : null);
     }
 
-    private async Task<StoredFile> ToStoredFileAsync(FileRecord file, CancellationToken cancellationToken) =>
-        ToStoredFile(file, await thumbnails.ExistsAsync(file.StorageKey, cancellationToken));
+    private TimeSpan RetentionOf(UserRecord user) =>
+        user.DeletedRetentionDays is { } days ? TimeSpan.FromDays(days) : retention.Period;
 
-    private StoredFile ToStoredFile(FileRecord file, bool hasThumbnail) =>
-        new(
+    private async Task<StoredFile> ToStoredFileAsync(
+        FileRecord file, TimeSpan kept, CancellationToken cancellationToken) =>
+        ToStoredFile(
+            file,
+            file.EncryptionKey is null || file.Path is null
+                ? null
+                : await contents.ReadInfoAsync(file.Path, cancellationToken),
+            kept);
+
+    private StoredFile ToStoredFile(FileRecord file, byte[]? info, TimeSpan kept)
+    {
+        var encrypted = file.EncryptionKey is not null;
+        return new(
             file.PublicId,
-            file.Name,
-            file.ContentType,
+            encrypted ? null : file.Name,
+            encrypted ? null : file.ContentType,
             file.SizeBytes,
             file.Sha256,
             file.CreatedAt,
             file.TakenAt,
             file.GroupId,
             file.DeletedAt,
-            file.DeletedAt + retention.Period,
-            hasThumbnail,
-            file.Path is null ? null : paths.FolderOf(file.Path));
+            file.DeletedAt + kept,
+            file.Thumbnail is not null,
+            encrypted || file.Path is null ? null : paths.FolderOf(file.Path),
+            file.ContentTag,
+            file.EditOf,
+            file.EncryptionKey,
+            info);
+    }
+
+    private async Task<bool> IsAgeFileAsync(byte[]? file, CancellationToken cancellationToken)
+    {
+        if (file is null)
+        {
+            return false;
+        }
+
+        using var stream = new MemoryStream(file, writable: false);
+        return await age.ReadHeaderAsync(stream, cancellationToken) is not null;
+    }
+
+    private async Task<bool> IsStagedAgeFileAsync(Guid storageKey, CancellationToken cancellationToken)
+    {
+        await using var stream = await contents.OpenStagedAsync(storageKey, cancellationToken);
+        return await age.ReadHeaderAsync(stream, cancellationToken) is not null;
+    }
 }

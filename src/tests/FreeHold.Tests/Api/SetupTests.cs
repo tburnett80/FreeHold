@@ -213,8 +213,8 @@ public sealed class SetupTests
             .Order();
 
         string[] expected = environment == "Development"
-            ? ["/alive", "/health", "/openapi/{documentName}.json", "api/v1/connection"]
-            : ["/health", "api/v1/connection"];
+            ? ["/alive", "/health", "/openapi/{documentName}.json", "api/v1/admin/sign-in", "api/v1/connection"]
+            : ["/health", "api/v1/admin/sign-in", "api/v1/connection"];
         Assert.AreSequenceEqual(expected, open);
     }
 
@@ -235,8 +235,8 @@ public sealed class SetupTests
         Assert.AreSequenceEqual(
             new[]
             {
-                "Content-Digest", "Content-Disposition", "FreeHold-Folder", "FreeHold-Group", "FreeHold-Taken-At", "id",
-                "Upload-Offset",
+                "Content-Digest", "Content-Disposition", "FreeHold-Content-Tag", "FreeHold-Edit-Of", "FreeHold-Folder",
+                "FreeHold-Group", "FreeHold-Info", "FreeHold-Key", "FreeHold-Taken-At", "id", "Upload-Offset",
             },
             upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
         Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);

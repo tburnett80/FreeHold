@@ -1,0 +1,4 @@
+# A throwaway key for test files only. It protects nothing.
+# FreeHold private key. Anyone who has it can read your backup.
+# public key: age1ugzme7q3l6ll49qnjgt0p8zcatte6hhnk7qklf2escqu8q9ar4hs7rsy96
+AGE-SECRET-KEY-1MFFTDKDZT054H8YSTCKM0RSW4EHDRPLAD0QJUNS6WXSWQQMDH4YS4JD99X

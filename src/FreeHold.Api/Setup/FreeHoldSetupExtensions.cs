@@ -1,5 +1,6 @@
 using System.ComponentModel.DataAnnotations;
 using System.Data.Common;
+using System.Reflection;
 using FreeHold.Api.Controllers;
 using FreeHold.Api.Http;
 using FreeHold.Core.Accessors;
@@ -9,6 +10,7 @@ using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Engines;
 using FreeHold.Core.Managers;
+using Microsoft.AspNetCore.Mvc.ModelBinding;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Data.SqlClient;
@@ -31,6 +33,10 @@ public static class FreeHoldSetupExtensions
             options => options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name)
                 ?? DefaultConnectionString(options.Provider, storage));
 
+        var access = builder.Configuration.BindValidated<AccessOptions>(AccessOptions.Section);
+        var admins = builder.Configuration.BindValidated<AdminOptions>(AdminOptions.Section);
+        var sync = builder.Configuration.BindValidated<SyncOptions>(SyncOptions.Section);
+
         builder.AddFreeHoldHttp();
         builder.AddFreeHoldSignIn(signIn);
         builder.Services.AddFreeHoldStorage(storage);
@@ -38,11 +44,20 @@ public static class FreeHoldSetupExtensions
 
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<ILibraryPathEngine, LibraryPathEngine>();
+        builder.Services.AddFreeHoldAccess(access, admins, signIn);
+        builder.Services.AddSingleton(new SyncLimits(sync.MaxRecordBytes));
+        builder.Services.AddScoped<ILimitEngine, LimitEngine>();
         builder.Services.AddScoped<IFileManager, FileManager>();
+        builder.Services.AddScoped<ISyncManager, SyncManager>();
         builder.Services.AddScoped<IThumbnailManager, ThumbnailManager>();
+        builder.Services.AddScoped<IReplacedCopyEngine, ReplacedCopyEngine>();
+        builder.Services.AddScoped<IEncryptionManager, EncryptionManager>();
+        builder.Services.AddSingleton<IAgeEngine, AgeEngine>();
+        builder.Services.AddSingleton<EncryptionProblems>();
         // In this order, after a SQLite database has been created where there was none.
         builder.Services.AddHostedService<DatabaseTablesCheck>();
         builder.Services.AddHostedService<BinCleanup>();
+        builder.Services.AddHostedService<EncryptionWorker>();
 
         return builder;
     }
@@ -50,7 +65,11 @@ public static class FreeHoldSetupExtensions
     public static WebApplication UseFreeHold(this WebApplication app)
     {
         app.UseExceptionHandler(new ExceptionHandlerOptions { StatusCodeSelector = ErrorStatusCodes.Select });
+        // After the handler, so that what a failed request had buffered is dropped before the error is written.
+        app.UseOwnResponseBuffers();
+        app.Services.GetRequiredService<LargeRequestGate>().Clear();
         app.UseStatusCodePages();
+        app.UseAdminPage();
         app.UseAuthentication();
         app.UseAuthorization();
 
@@ -66,7 +85,11 @@ public static class FreeHoldSetupExtensions
 
     private static void AddFreeHoldHttp(this WebApplicationBuilder builder)
     {
-        builder.Services.AddControllers();
+        // A byte[] is one value. Checked element by element, a record of 10 MB takes hundreds of MB.
+        builder.Services.AddControllers(options =>
+            options.ModelMetadataDetailsProviders.Add(new SuppressChildValidationMetadataProvider(typeof(byte[]))));
+        builder.Services.AddSingleton(services => new LargeRequestGate(
+            services.GetRequiredService<DiskStorageSettings>(), GC.GetGCMemoryInfo().TotalAvailableMemoryBytes));
         builder.Services.AddProblemDetails();
         builder.Services.AddOpenApi(options =>
         {
@@ -99,6 +122,83 @@ public static class FreeHoldSetupExtensions
                 .Build());
     }
 
+    private static void AddFreeHoldAccess(
+        this IServiceCollection services, AccessOptions access, AdminOptions admins, SignInOptions signIn)
+    {
+        string[] subjects = [.. admins.Subjects.Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim())];
+        string[] emails = [.. admins.Emails.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim())];
+
+        // Nobody could ever be approved. There is no default admin to fall back on.
+        if (access.RequireApproval && subjects.Length == 0 && emails.Length == 0)
+        {
+            throw new InvalidOperationException(
+                "No admin is named. Set Admin__Emails__0 or Admin__Subjects__0 to the person who runs the server, or "
+                + "Access__RequireApproval=false to let anyone who can sign in use it.");
+        }
+
+        services.AddSingleton(new AccessSettings(subjects, emails, access.RequireApproval));
+        services.AddSingleton(new RemovedRetention(TimeSpan.FromDays(access.RemovedRetentionDays)));
+        services.AddSingleton(new AdminSignInDetails(
+            signIn.Authority,
+            string.IsNullOrWhiteSpace(admins.ClientId) ? signIn.ClientId : admins.ClientId));
+        services.AddSingleton(new ServerVersion(
+            typeof(FreeHoldSetupExtensions).Assembly
+                .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion.Split('+')[0]
+            ?? "unknown"));
+        services.AddScoped<IAccessManager, AccessManager>();
+        services.AddScoped<IAdminManager, AdminManager>();
+    }
+
+    // The page holds no data. It signs in from the browser and asks the admin API, which checks every request.
+    private static void UseAdminPage(this WebApplication app)
+    {
+        var authority = app.Services.GetRequiredService<AdminSignInDetails>().Authority;
+        var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+        app.Use(async (context, next) =>
+        {
+            if (context.Request.Path.StartsWithSegments("/admin"))
+            {
+                var sources = await ProviderOriginsAsync(authority, bearer, context.RequestAborted);
+                var headers = context.Response.Headers;
+                headers.ContentSecurityPolicy =
+                    $"default-src 'self'; connect-src 'self' {sources}; frame-ancestors 'none'; base-uri 'none'";
+                headers.XContentTypeOptions = "nosniff";
+                headers["Referrer-Policy"] = "no-referrer";
+                headers.CacheControl = "no-cache";
+            }
+
+            await next();
+        });
+        app.UseDefaultFiles();
+        app.UseStaticFiles();
+    }
+
+    // The page reads the provider's description at the issuer, then asks for tokens wherever that says, which for
+    // some providers is another host.
+    private static async Task<string> ProviderOriginsAsync(
+        string authority, JwtBearerOptions bearer, CancellationToken cancellationToken)
+    {
+        var origins = new List<string> { Origin(authority) };
+        try
+        {
+            if (bearer.ConfigurationManager is { } manager
+                && (await manager.GetConfigurationAsync(cancellationToken)).TokenEndpoint is { Length: > 0 } token
+                && !origins.Contains(Origin(token)))
+            {
+                origins.Add(Origin(token));
+            }
+        }
+        catch (InvalidOperationException)
+        {
+            // The provider cannot be reached now. The page could not sign in either.
+        }
+
+        return string.Join(' ', origins);
+
+        static string Origin(string address) => new Uri(address).GetLeftPart(UriPartial.Authority);
+    }
+
     private static void AddFreeHoldStorage(this IServiceCollection services, StorageOptions storage)
     {
         services.AddSingleton(new UploadLimits(storage.MaxFileBytes, storage.MaxUserBytes));
@@ -108,6 +208,8 @@ public static class FreeHoldSetupExtensions
         services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
         services.AddSingleton(new ThumbnailLimits(storage.MaxThumbnailBytes));
         services.AddSingleton<IThumbnailAccessor, DiskThumbnailAccessor>();
+        services.AddSingleton<IRecordContentAccessor, DiskRecordContentAccessor>();
+        services.AddSingleton<IPreviousCopyAccessor, DiskPreviousCopyAccessor>();
     }
 
     // The server only uses the database; its tables are created separately. SQLite is the exception (see
@@ -125,16 +227,19 @@ public static class FreeHoldSetupExtensions
                 services.AddSingleton(_ => CreateSqliteDataSource(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, SqliteUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, SqliteFileIndexAccessor>();
+                services.AddSingleton<IRecordAccessor, SqliteRecordAccessor>();
                 break;
             case DatabaseProvider.PostgreSql:
                 services.AddSingleton<DbDataSource>(_ => NpgsqlDataSource.Create(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, PostgresUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, PostgresFileIndexAccessor>();
+                services.AddSingleton<IRecordAccessor, PostgresRecordAccessor>();
                 break;
             case DatabaseProvider.SqlServer:
                 services.AddSingleton(_ => SqlClientFactory.Instance.CreateDataSource(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, SqlServerUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, SqlServerFileIndexAccessor>();
+                services.AddSingleton<IRecordAccessor, SqlServerRecordAccessor>();
                 break;
             default:
                 throw new InvalidOperationException($"Unknown database provider: {database.Provider}.");
