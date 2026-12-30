@@ -4,10 +4,11 @@ namespace FreeHold.Core.Managers;
 public sealed record UserIdentity(string Issuer, string Subject);
 
 /// <param name="FileId">Chosen by the client, so a repeated upload is recognised.</param>
-/// <param name="Length">The size the client says it will send.</param>
+/// <param name="Length">The size the client says the whole file has.</param>
 /// <param name="Sha256">The checksum the client says the content has.</param>
 /// <param name="TakenAt">When the photo or video was taken, to the second, in the time where it was taken.</param>
 /// <param name="GroupId">Shared by files that make up one item.</param>
+/// <param name="Offset">How much of the file an earlier attempt sent. The content starts from there.</param>
 public sealed record UploadRequest(
     UserIdentity User,
     Guid FileId,
@@ -17,7 +18,8 @@ public sealed record UploadRequest(
     byte[] Sha256,
     Stream Content,
     DateTimeOffset? TakenAt = null,
-    Guid? GroupId = null);
+    Guid? GroupId = null,
+    long Offset = 0);
 
 public enum UploadOutcome
 {
@@ -34,11 +36,19 @@ public enum UploadOutcome
     FileTooLarge,
     UserLimitReached,
     ServerStorageFull,
+
+    /// <summary>The upload to be continued is still being received from another request.</summary>
+    UploadInProgress,
+
+    /// <summary>The offset is not how much of the file the server has.</summary>
+    OffsetMismatch,
 }
 
 /// <param name="File">Set when the file is stored.</param>
 /// <param name="LimitBytes">The limit that was hit, if any.</param>
-public sealed record UploadResult(UploadOutcome Outcome, StoredFile? File = null, long? LimitBytes = null);
+/// <param name="OffsetBytes">How much of the file the server has, when the offset was wrong.</param>
+public sealed record UploadResult(
+    UploadOutcome Outcome, StoredFile? File = null, long? LimitBytes = null, long? OffsetBytes = null);
 
 public sealed record StoredFile(
     Guid Id,
@@ -59,6 +69,9 @@ public sealed record FileDownload(StoredFile File, Stream Content);
 
 /// <summary>How long a file stays in the bin before the server erases it.</summary>
 public sealed record BinRetention(TimeSpan Period);
+
+/// <summary>How long an incomplete upload is kept after its last byte.</summary>
+public sealed record UploadRetention(TimeSpan Period);
 
 /// <summary>Limits for users who have none of their own.</summary>
 public sealed record UploadLimits(long MaxFileBytes, long MaxUserBytes);

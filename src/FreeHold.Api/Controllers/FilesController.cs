@@ -16,16 +16,21 @@ public sealed class FilesController(IFileManager files) : ControllerBase
     private const int MaxContentTypeLength = 255;
     private const string TakenAtHeader = "FreeHold-Taken-At";
     private const string GroupHeader = "FreeHold-Group";
+    private const string OffsetHeader = "Upload-Offset";
 
     private static readonly string[] TakenAtFormats = ["yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss'Z'"];
 
-    /// <summary>Stores a file. Sending the same file again with the same id is safe.</summary>
+    /// <summary>
+    /// Stores a file. Sending the same file again with the same id is safe. An interrupted upload can be continued:
+    /// ask how much arrived, then send the rest with that offset. The other headers describe the whole file.
+    /// </summary>
     /// <param name="id">A new random id chosen by the client.</param>
     /// <param name="contentDigest">The content's SHA-256, as "sha-256=:base64:" (RFC 9530).</param>
     /// <param name="contentDisposition">The file's name, as "attachment; filename*=UTF-8''name" (RFC 6266).</param>
     /// <param name="takenAt">When a photo or video was taken, in the time where it was taken, such as
     /// "2026-12-29T18:20:00-05:00". The file is kept in the folder for that month.</param>
     /// <param name="group">A random id shared by files that make up one item, such as a Live Photo.</param>
+    /// <param name="offset">How much of the file the server already has. The body is what comes after it.</param>
     [HttpPut("{id:guid}")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limits are checked by the manager.
@@ -42,11 +47,17 @@ public sealed class FilesController(IFileManager files) : ControllerBase
         [FromHeader(Name = "Content-Disposition"), Required] string contentDisposition,
         [FromHeader(Name = TakenAtHeader)] string? takenAt = null,
         [FromHeader(Name = GroupHeader)] string? group = null,
+        [FromHeader(Name = OffsetHeader)] long offset = 0,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
         {
             return Refuse(StatusCodes.Status411LengthRequired, "length_required", "Content-Length is required.");
+        }
+
+        if (offset < 0 || offset > long.MaxValue - length)
+        {
+            return Refuse(StatusCodes.Status400BadRequest, "invalid_offset", $"{OffsetHeader} is not valid.");
         }
 
         if (ContentDigest.ParseSha256(contentDigest) is not { } sha256)
@@ -100,7 +111,16 @@ public sealed class FilesController(IFileManager files) : ControllerBase
 
         var result = await files.UploadAsync(
             new UploadRequest(
-                User.GetUserIdentity(), id, name, contentType, length, sha256, Request.Body, taken, groupId),
+                User.GetUserIdentity(),
+                id,
+                name,
+                contentType,
+                offset + length,
+                sha256,
+                Request.Body,
+                taken,
+                groupId,
+                offset),
             cancellationToken);
 
         return result.Outcome switch
@@ -125,8 +145,24 @@ public sealed class FilesController(IFileManager files) : ControllerBase
                 result.LimitBytes),
             UploadOutcome.ServerStorageFull => Refuse(
                 StatusCodes.Status507InsufficientStorage, "server_storage_full", "The server's storage is full."),
+            UploadOutcome.UploadInProgress => Refuse(
+                StatusCodes.Status409Conflict, "upload_in_progress", "This file is still being received. Try again."),
+            UploadOutcome.OffsetMismatch => RefuseOffset(result.OffsetBytes.GetValueOrDefault()),
             _ => throw new InvalidOperationException($"Unknown upload outcome: {result.Outcome}."),
         };
+    }
+
+    /// <summary>
+    /// Says in "Upload-Offset" how much of a file the server has: the offset to continue an upload from.
+    /// </summary>
+    [HttpHead("{id:guid}/upload")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    public async Task<IActionResult> GetUploadOffsetAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var offset = await files.GetUploadOffsetAsync(User.GetUserIdentity(), id, cancellationToken);
+        Response.Headers[OffsetHeader] = offset.ToString(CultureInfo.InvariantCulture);
+        Response.Headers.CacheControl = "no-store";
+        return NoContent();
     }
 
     /// <summary>Lists the caller's files, oldest first.</summary>
@@ -214,6 +250,15 @@ public sealed class FilesController(IFileManager files) : ControllerBase
     {
         await files.EmptyBinAsync(User.GetUserIdentity(), cancellationToken);
         return NoContent();
+    }
+
+    private ObjectResult RefuseOffset(long offset)
+    {
+        Response.Headers[OffsetHeader] = offset.ToString(CultureInfo.InvariantCulture);
+        var refusal = Refuse(
+            StatusCodes.Status409Conflict, "offset_mismatch", "The upload does not continue from that offset.");
+        ((ProblemDetails)refusal.Value!).Extensions["offsetBytes"] = offset;
+        return refusal;
     }
 
     private static string? ReadName(string contentDisposition)

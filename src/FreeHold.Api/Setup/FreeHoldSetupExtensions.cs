@@ -102,6 +102,7 @@ public static class FreeHoldSetupExtensions
     {
         services.AddSingleton(new UploadLimits(storage.MaxFileBytes, storage.MaxUserBytes));
         services.AddSingleton(new BinRetention(TimeSpan.FromDays(storage.DeletedRetentionDays)));
+        services.AddSingleton(new UploadRetention(TimeSpan.FromDays(storage.IncompleteUploadRetentionDays)));
         services.AddSingleton(new DiskStorageSettings(storage.RootPath, storage.MinFreeBytes));
         services.AddSingleton<IFileContentAccessor, DiskFileContentAccessor>();
     }

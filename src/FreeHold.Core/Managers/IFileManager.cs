@@ -3,7 +3,17 @@ namespace FreeHold.Core.Managers;
 /// <summary>Stores a user's files and gives them back. A user only ever reaches their own files.</summary>
 public interface IFileManager
 {
+    /// <summary>
+    /// Stores a file. When the content fails to arrive, what did arrive is kept, and a later call continues from
+    /// there.
+    /// </summary>
     Task<UploadResult> UploadAsync(UploadRequest request, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// How much of a file the server has: the offset to continue an upload from. The whole size once the file is
+    /// stored, and zero when there is nothing.
+    /// </summary>
+    Task<long> GetUploadOffsetAsync(UserIdentity user, Guid fileId, CancellationToken cancellationToken = default);
 
     /// <summary>Lists files oldest first. Returns null when <paramref name="after"/> is not one of the user's files.</summary>
     Task<FilePage?> ListAsync(UserIdentity user, Guid? after, int limit, CancellationToken cancellationToken = default);
@@ -36,8 +46,8 @@ public interface IFileManager
     Task EmptyBinAsync(UserIdentity user, CancellationToken cancellationToken = default);
 
     /// <summary>
-    /// For every user, erases what has been in the bin longer than it is kept, and finishes erases that were cut
-    /// short.
+    /// For every user, erases what has been in the bin longer than it is kept, finishes erases that were cut short,
+    /// and removes incomplete uploads that were abandoned.
     /// </summary>
     Task EraseExpiredAsync(CancellationToken cancellationToken = default);
 }

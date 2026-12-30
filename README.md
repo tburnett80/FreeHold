@@ -22,6 +22,7 @@ Set these as environment variables on the container.
 | `Storage__MaxFileBytes` | Largest file a user can upload | 1 GB |
 | `Storage__MaxUserBytes` | Most a user can store in total | 10 GB |
 | `Storage__DeletedRetentionDays` | Days a deleted file can still be restored | 30 |
+| `Storage__IncompleteUploadRetentionDays` | Days an interrupted upload can still be continued | 7 |
 | `Storage__MinFreeBytes` | Free disk space that uploads must leave | 1 GB |
 
 With SQLite, the server creates the database file and its tables when the file is missing, so there is nothing to set up: give it the three `Authentication__` settings and a volume at `/data`, which holds the database and the files. A folder of this computer mounted there must be writable by user 1654. The server never changes an existing database.

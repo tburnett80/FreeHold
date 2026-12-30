@@ -62,6 +62,10 @@ public sealed class StorageOptions
     [Range(1, 3650)]
     public int DeletedRetentionDays { get; set; } = 30;
 
+    /// <summary>How many days an incomplete upload is kept, to be continued.</summary>
+    [Range(1, 3650)]
+    public int IncompleteUploadRetentionDays { get; set; } = 7;
+
     /// <summary>Uploads that would leave less free disk space than this are refused.</summary>
     [Range(0, long.MaxValue)]
     public long MinFreeBytes { get; set; } = 1 * Gibibyte;

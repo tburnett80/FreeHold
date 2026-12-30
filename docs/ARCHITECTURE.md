@@ -84,14 +84,28 @@ An operation that fails part way is rolled back. For example, if the file is sav
 
 An upload runs in this order, so a listed file always has its content:
 
-1. Write the content to `incoming/` while computing its checksum.
+1. Write the content to `incoming/<user id>-<file id>` while computing its checksum. Once it has the stated size, move it to `incoming/<storage key>`.
 2. Compare size and checksum with what the client stated.
 3. Move the content into the library, in the folder for the month it was taken (see below).
 4. Add the file to the database, checking the user's limit again in the same transaction.
 
-- A failure before step 4 removes the content.
+- When the content stops arriving, what did arrive is kept, so the upload can be continued (see below).
+- Any other failure before step 4 removes the content.
 - If step 4 fails without a clear answer, the content is removed only once the database confirms that no file uses it.
-- If the process stops part way, or the undo fails, unused content can stay on disk. It is never listed, and trying the upload again stores a second copy. Nothing cleans it up yet.
+- If the process stops part way, or the undo fails, unused content can stay on disk. It is never listed, and trying the upload again stores a second copy. Only what is left in `incoming/` is cleaned up.
+
+### Interrupted uploads
+
+1. The client asks `HEAD /api/v1/files/{id}/upload`. `Upload-Offset` says how many bytes the server has.
+2. It sends the usual `PUT` with that `Upload-Offset` and only the bytes after it. The other headers describe the whole file.
+3. The server checks the size and checksum of the whole file, as above.
+
+- Without the header, or with 0, an upload starts again.
+- A wrong offset is refused with 409 `offset_mismatch`, which gives the right one.
+- While one request is receiving a file, another that continues it is refused with 409 `upload_in_progress`. One that sends the whole file is received apart and cannot be continued. One server process is assumed.
+- For a file that is already stored, the offset is its size.
+- An incomplete upload is removed `Storage__IncompleteUploadRetentionDays` (7) after its last byte, by the clean-up that empties the bin. It does not count towards the user's limit, only towards the free disk space that must remain.
+- The header names follow the IETF resumable upload draft, but the protocol is FreeHold's own.
 
 ## The library
 
@@ -143,5 +157,5 @@ Not everything fits these three layers. Discuss exceptions during design. Keep i
 ## To be defined
 
 - Specific pipeline patterns.
-- File sync protocol, including resuming interrupted uploads.
-- Cleaning up unused content.
+- File sync protocol.
+- Cleaning up unused content, other than abandoned uploads.

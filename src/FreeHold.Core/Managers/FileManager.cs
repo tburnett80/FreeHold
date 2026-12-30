@@ -11,6 +11,7 @@ public sealed class FileManager(
     ILibraryPathEngine paths,
     UploadLimits limits,
     BinRetention retention,
+    UploadRetention uploadRetention,
     TimeProvider timeProvider,
     ILogger<FileManager> logger) : IFileManager
 {
@@ -52,8 +53,25 @@ public sealed class FileManager(
             GroupId: request.GroupId);
 
         var place = paths.Place(user.Id, request.TakenAt, request.Name);
-        var (refused, path) = await StoreContentAsync(file, place, request.Content, cancellationToken);
+        var (refused, path) = await StoreContentAsync(user.Id, request, file, place, cancellationToken);
         return refused ?? await AddToIndexAsync(user.Id, request, file with { Path = path }, userLimit);
+    }
+
+    public async Task<long> GetUploadOffsetAsync(
+        UserIdentity user, Guid fileId, CancellationToken cancellationToken = default)
+    {
+        var (record, file) = await FindAsync(user, fileId, cancellationToken);
+        if (record is null)
+        {
+            return 0;
+        }
+
+        if (file is not null)
+        {
+            return file.DeletedAt is null ? file.SizeBytes : 0;
+        }
+
+        return await contents.GetReceivedLengthAsync(record.Id, fileId, cancellationToken);
     }
 
     public async Task<FilePage?> ListAsync(
@@ -191,6 +209,15 @@ public sealed class FileManager(
     public async Task EraseExpiredAsync(CancellationToken cancellationToken = default)
     {
         var now = timeProvider.GetUtcNow();
+        try
+        {
+            await contents.DeleteAbandonedAsync(now - uploadRetention.Period, cancellationToken);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning(exception, "Could not remove abandoned uploads.");
+        }
+
         await index.MarkExpiredErasedAsync(now - retention.Period, now, cancellationToken);
         foreach (var erased in await index.ListErasedAsync(cancellationToken))
         {
@@ -216,12 +243,23 @@ public sealed class FileManager(
 
     /// <summary>Returns the reason the content was refused, or the path where it is stored.</summary>
     private async Task<(UploadResult? Refused, string? Path)> StoreContentAsync(
-        FileRecord file, LibraryPlace place, Stream content, CancellationToken cancellationToken)
+        long userId,
+        UploadRequest request,
+        FileRecord file,
+        LibraryPlace place,
+        CancellationToken cancellationToken)
     {
         var stored = false;
         try
         {
-            var staged = await contents.StageAsync(file.StorageKey, content, file.SizeBytes, cancellationToken);
+            var staged = await contents.StageAsync(
+                userId,
+                file.PublicId,
+                file.StorageKey,
+                request.Content,
+                request.Offset,
+                file.SizeBytes,
+                cancellationToken);
             if (staged.Length != file.SizeBytes || !staged.Sha256.AsSpan().SequenceEqual(file.Sha256))
             {
                 return (new UploadResult(UploadOutcome.ContentMismatch), null);
@@ -231,6 +269,14 @@ public sealed class FileManager(
                 file.StorageKey, place.Folder, place.FileName, cancellationToken);
             stored = true;
             return (null, path);
+        }
+        catch (UploadInProgressException)
+        {
+            return (new UploadResult(UploadOutcome.UploadInProgress), null);
+        }
+        catch (OffsetMismatchException exception)
+        {
+            return (new UploadResult(UploadOutcome.OffsetMismatch, OffsetBytes: exception.Received), null);
         }
         catch (StorageFullException)
         {
