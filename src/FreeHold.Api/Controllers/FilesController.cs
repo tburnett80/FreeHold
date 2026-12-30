@@ -8,19 +8,61 @@ using Microsoft.Net.Http.Headers;
 
 namespace FreeHold.Api.Controllers;
 
+/// <param name="PublicKey">The key encryption is about to be turned on with.</param>
+public sealed record ContentTagsBody(string PublicKey, IReadOnlyList<FileContentTag> Tags);
+
 [ApiController]
 [Route("api/v1/files")]
+[RequireAccess]
 public sealed class FilesController(
-    IFileManager files, IThumbnailManager thumbnails, ThumbnailLimits thumbnailLimits) : ControllerBase
+    IFileManager files,
+    IThumbnailManager thumbnails,
+    ThumbnailLimits thumbnailLimits,
+    IEncryptionManager encryption) : ControllerBase
 {
+    private const int MaxTags = 500;
+
     private const int MaxNameLength = 1024;
     private const int MaxContentTypeLength = 255;
     private const string TakenAtHeader = "FreeHold-Taken-At";
     private const string GroupHeader = "FreeHold-Group";
     private const string OffsetHeader = "Upload-Offset";
     private const string FolderHeader = "FreeHold-Folder";
+    private const string ContentTagHeader = "FreeHold-Content-Tag";
+    private const string KeyHeader = "FreeHold-Key";
+    private const string CodeHeader = "FreeHold-Code";
+    private const string InfoHeader = "FreeHold-Info";
+    private const string EditOfHeader = "FreeHold-Edit-Of";
+    private const int MaxInfoBytes = 12 * 1024;
 
     private static readonly string[] TakenAtFormats = ["yyyy-MM-dd'T'HH:mm:sszzz", "yyyy-MM-dd'T'HH:mm:ss'Z'"];
+
+    /// <summary>
+    /// Stores the content tags of files before encryption is turned on, so that an app can still recognise them
+    /// once the server has encrypted them.
+    /// </summary>
+    [HttpPut("content-tags")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    public async Task<IActionResult> SetContentTagsAsync(
+        ContentTagsBody body, CancellationToken cancellationToken = default)
+    {
+        if (!encryption.IsKey(body.PublicKey))
+        {
+            return Refuse(StatusCodes.Status400BadRequest, "invalid_key", "That is not an age public key.");
+        }
+
+        if (body.Tags.Count > MaxTags || body.Tags.Any(tag => tag is null || !Hex.Is32Bytes(tag.ContentTag)))
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest,
+                "invalid_content_tag",
+                $"Send at most {MaxTags} tags, each 64 lowercase hex characters.");
+        }
+
+        await encryption.SetContentTagsAsync(User.GetUserIdentity(), body.PublicKey, body.Tags, cancellationToken);
+        return NoContent();
+    }
 
     /// <summary>
     /// Stores a file. Sending the same file again with the same id is safe. An interrupted upload can be continued:
@@ -35,6 +77,11 @@ public sealed class FilesController(
     /// <param name="offset">How much of the file the server already has. The body is what comes after it.</param>
     /// <param name="folder">Where to keep the file instead, relative to the user's own folder, such as
     /// "Family/Scans". Percent-encoded UTF-8.</param>
+    /// <param name="contentTag">64 lowercase hex characters that mean something only to the client, so that it can
+    /// recognise content it sent before. Kept with the file. Required for an encrypted file.</param>
+    /// <param name="key">The age recipient the file is encrypted to. Required on an encrypted account.</param>
+    /// <param name="info">The encrypted details file, as base64. Required with "FreeHold-Key".</param>
+    /// <param name="editOf">The id of the file this is the edited version of.</param>
     [HttpPut("{id:guid}")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limits are checked by the manager.
@@ -49,11 +96,15 @@ public sealed class FilesController(
     public async Task<IActionResult> UploadAsync(
         Guid id,
         [FromHeader(Name = ContentDigest.HeaderName), Required] string contentDigest,
-        [FromHeader(Name = "Content-Disposition"), Required] string contentDisposition,
+        [FromHeader(Name = "Content-Disposition")] string? contentDisposition = null,
         [FromHeader(Name = TakenAtHeader)] string? takenAt = null,
         [FromHeader(Name = GroupHeader)] string? group = null,
         [FromHeader(Name = OffsetHeader)] long offset = 0,
         [FromHeader(Name = FolderHeader)] string? folder = null,
+        [FromHeader(Name = ContentTagHeader)] string? contentTag = null,
+        [FromHeader(Name = KeyHeader)] string? key = null,
+        [FromHeader(Name = InfoHeader)] string? info = null,
+        [FromHeader(Name = EditOfHeader)] string? editOf = null,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
@@ -72,7 +123,17 @@ public sealed class FilesController(
                 StatusCodes.Status400BadRequest, "invalid_digest", "Content-Digest must have a sha-256 value.");
         }
 
-        if (ReadName(contentDisposition) is not { } name)
+        var encrypted = key is not null;
+        if (encrypted && (contentDisposition is not null || takenAt is not null || folder is not null))
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest,
+                "details_not_allowed",
+                "An encrypted file's name, time and folder go in FreeHold-Info only.");
+        }
+
+        var name = encrypted ? "" : ReadName(contentDisposition);
+        if (name is null)
         {
             return Refuse(
                 StatusCodes.Status400BadRequest,
@@ -80,7 +141,8 @@ public sealed class FilesController(
                 $"Content-Disposition must have a file name of 1 to {MaxNameLength} characters.");
         }
 
-        if (ReadContentType() is not { } contentType)
+        if (ReadContentType() is not { } contentType
+            || (encrypted && contentType != MediaTypeNames.Application.Octet))
         {
             return Refuse(StatusCodes.Status400BadRequest, "invalid_content_type", "Content-Type is not valid.");
         }
@@ -121,6 +183,49 @@ public sealed class FilesController(
             return RefuseFolder();
         }
 
+        if (contentTag is not null && (contentTag.Length != 64 || !contentTag.All(char.IsAsciiHexDigitLower)))
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest,
+                "invalid_content_tag",
+                $"{ContentTagHeader} must be 64 lowercase hex characters.");
+        }
+
+        byte[]? details = null;
+        if (encrypted)
+        {
+            if (contentTag is null)
+            {
+                return Refuse(
+                    StatusCodes.Status400BadRequest,
+                    "invalid_content_tag",
+                    $"{ContentTagHeader} is required for an encrypted file.");
+            }
+
+            var buffer = new byte[MaxInfoBytes];
+            if (info is null || !Convert.TryFromBase64String(info, buffer, out var written))
+            {
+                return Refuse(
+                    StatusCodes.Status400BadRequest,
+                    "invalid_info",
+                    $"{InfoHeader} must be base64 of at most {MaxInfoBytes} bytes.");
+            }
+
+            details = buffer[..written];
+        }
+
+        Guid? original = null;
+        if (editOf is not null)
+        {
+            if (!Guid.TryParseExact(editOf, "D", out var parsed) || parsed == id)
+            {
+                return Refuse(
+                    StatusCodes.Status400BadRequest, "unknown_original", $"{EditOfHeader} must be another file's id.");
+            }
+
+            original = parsed;
+        }
+
         var result = await files.UploadAsync(
             new UploadRequest(
                 User.GetUserIdentity(),
@@ -133,7 +238,11 @@ public sealed class FilesController(
                 taken,
                 groupId,
                 offset,
-                folder is null ? null : Uri.UnescapeDataString(folder)),
+                folder is null ? null : Uri.UnescapeDataString(folder),
+                contentTag,
+                key,
+                details,
+                original),
             cancellationToken);
 
         return result.Outcome switch
@@ -165,6 +274,17 @@ public sealed class FilesController(
                 "upload_stalled",
                 "The upload stopped arriving. Ask how much arrived and continue."),
             UploadOutcome.InvalidFolder => RefuseFolder(),
+            UploadOutcome.EncryptionRequired => Refuse(
+                StatusCodes.Status409Conflict,
+                "encryption_required",
+                "The account is encrypted. Encrypt the file and send it again."),
+            UploadOutcome.WrongKey => RefuseKey(result.CurrentKey),
+            UploadOutcome.NotEncrypted => Refuse(
+                StatusCodes.Status400BadRequest,
+                "not_encrypted",
+                "The file and its details must each be an age file for one X25519 recipient."),
+            UploadOutcome.UnknownOriginal => Refuse(
+                StatusCodes.Status400BadRequest, "unknown_original", "You have no file with the id it is an edit of."),
             UploadOutcome.FolderUnavailable => Refuse(
                 StatusCodes.Status409Conflict,
                 "folder_unavailable",
@@ -226,7 +346,13 @@ public sealed class FilesController(
 
         Response.Headers[ContentDigest.HeaderName] = ContentDigest.Format(download.File.Sha256);
         Response.Headers.XContentTypeOptions = "nosniff";
-        return File(download.Content, download.File.ContentType, download.File.Name);
+        if (download.File.Key is { } key)
+        {
+            Response.Headers[KeyHeader] = key;
+        }
+
+        return File(
+            download.Content, download.File.ContentType ?? MediaTypeNames.Application.Octet, download.File.Name);
     }
 
     /// <summary>
@@ -234,6 +360,8 @@ public sealed class FilesController(
     /// </summary>
     /// <param name="id">The file's id. The file must be stored already.</param>
     /// <param name="contentDigest">The thumbnail's SHA-256, as "sha-256=:base64:" (RFC 9530).</param>
+    /// <param name="key">The age recipient it is encrypted to, for an encrypted file.</param>
+    /// <param name="code">64 lowercase hex characters that the client checks it by, for an encrypted file.</param>
     [HttpPut("{id:guid}/thumbnail")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limit is checked by the manager.
@@ -246,11 +374,19 @@ public sealed class FilesController(
     public async Task<IActionResult> UploadThumbnailAsync(
         Guid id,
         [FromHeader(Name = ContentDigest.HeaderName), Required] string contentDigest,
+        [FromHeader(Name = KeyHeader)] string? key = null,
+        [FromHeader(Name = CodeHeader)] string? code = null,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
         {
             return Refuse(StatusCodes.Status411LengthRequired, "length_required", "Content-Length is required.");
+        }
+
+        if (code is not null && !Hex.Is32Bytes(code))
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest, "invalid_code", $"{CodeHeader} must be 64 lowercase hex characters.");
         }
 
         if (length == 0)
@@ -265,7 +401,8 @@ public sealed class FilesController(
         }
 
         var outcome = await thumbnails.SaveAsync(
-            new ThumbnailUpload(User.GetUserIdentity(), id, length, sha256, Request.Body), cancellationToken);
+            new ThumbnailUpload(User.GetUserIdentity(), id, length, sha256, Request.Body, key, code),
+            cancellationToken);
 
         return outcome switch
         {
@@ -283,9 +420,26 @@ public sealed class FilesController(
                 "The content received does not match its stated size or checksum."),
             ThumbnailOutcome.ServerStorageFull => Refuse(
                 StatusCodes.Status507InsufficientStorage, "server_storage_full", "The server's storage is full."),
+            ThumbnailOutcome.WrongKey => Refuse(
+                StatusCodes.Status409Conflict,
+                "wrong_key",
+                "An encrypted file's thumbnail needs the current key and a code."),
+            ThumbnailOutcome.NotEncrypted => Refuse(
+                StatusCodes.Status400BadRequest, "not_encrypted", "The thumbnail must be an age file."),
+            ThumbnailOutcome.EncryptionInProgress => Refuse(
+                StatusCodes.Status409Conflict, "encryption_in_progress", "This file is not encrypted yet. Try later."),
             _ => throw new InvalidOperationException($"Unknown thumbnail outcome: {outcome}."),
         };
     }
+
+    /// <summary>Removes a file's thumbnail and keeps the file. Another can be uploaded afterwards.</summary>
+    [HttpDelete("{id:guid}/thumbnail")]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DeleteThumbnailAsync(Guid id, CancellationToken cancellationToken = default) =>
+        await thumbnails.DeleteAsync(User.GetUserIdentity(), id, cancellationToken)
+            ? NoContent()
+            : Refuse(StatusCodes.Status404NotFound, "thumbnail_not_found", "There is no thumbnail for this id.");
 
     /// <summary>Downloads a file's thumbnail, also while the file is in the bin.</summary>
     [HttpGet("{id:guid}/thumbnail")]
@@ -293,15 +447,25 @@ public sealed class FilesController(
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
     public async Task<IActionResult> DownloadThumbnailAsync(Guid id, CancellationToken cancellationToken = default)
     {
-        var content = await thumbnails.OpenAsync(User.GetUserIdentity(), id, cancellationToken);
-        if (content is null)
+        var thumbnail = await thumbnails.OpenAsync(User.GetUserIdentity(), id, cancellationToken);
+        if (thumbnail is null)
         {
             return Refuse(StatusCodes.Status404NotFound, "thumbnail_not_found", "There is no thumbnail for this id.");
         }
 
         // What the bytes are is for the client to know: it may have encrypted them.
         Response.Headers.XContentTypeOptions = "nosniff";
-        return File(content, MediaTypeNames.Application.Octet);
+        if (thumbnail.Key is { } key)
+        {
+            Response.Headers[KeyHeader] = key;
+        }
+
+        if (thumbnail.Code is { } code)
+        {
+            Response.Headers[CodeHeader] = code;
+        }
+
+        return File(thumbnail.Content, MediaTypeNames.Application.Octet);
     }
 
     /// <summary>Moves a file to the bin. It can be restored until the server erases it.</summary>
@@ -357,6 +521,13 @@ public sealed class FilesController(
         return NoContent();
     }
 
+    private ObjectResult RefuseKey(string? current)
+    {
+        var refusal = Refuse(StatusCodes.Status409Conflict, "wrong_key", "The account takes another key.");
+        ((ProblemDetails)refusal.Value!).Extensions["currentKey"] = current;
+        return refusal;
+    }
+
     private ObjectResult RefuseFolder() =>
         Refuse(StatusCodes.Status400BadRequest, "invalid_folder", $"{FolderHeader} does not name a usable folder.");
 
@@ -369,7 +540,7 @@ public sealed class FilesController(
         return refusal;
     }
 
-    private static string? ReadName(string contentDisposition)
+    private static string? ReadName(string? contentDisposition)
     {
         if (!ContentDispositionHeaderValue.TryParse(contentDisposition, out var header))
         {

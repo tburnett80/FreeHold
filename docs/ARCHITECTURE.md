@@ -112,7 +112,7 @@ An upload runs in this order, so a listed file always has its content:
 
 ## The library
 
-Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `Undated/` when the client gives no date, so they can be read straight from the disk. A user may instead choose a folder of their own (see below).
+Unencrypted files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `Undated/` when the client gives no date, so they can be read straight from the disk. A user may instead choose a folder of their own (see below). Encrypted files get random names and no folders (`ENCRYPTION_API.md`); `scripts/rebuild-encrypted.sh` puts them back under their own names with the user's private key.
 
 - The client says when a photo was taken (`FreeHold-Taken-At`). The server never reads content to find out.
 - `LibraryPathEngine` makes names that Linux, Windows and macOS accept. The database keeps the name as sent.
@@ -144,12 +144,39 @@ A client may give each stored file one thumbnail, which it makes itself. The ser
 |---|---|
 | `PUT /api/v1/files/{id}/thumbnail` | stores or replaces it. Needs `Content-Length` and `Content-Digest`. 204 |
 | `GET /api/v1/files/{id}/thumbnail` | returns it, also while the file is in the bin. 404 `thumbnail_not_found` |
+| `DELETE /api/v1/files/{id}/thumbnail` | removes it and keeps the file. 204, or 404 `thumbnail_not_found` |
 
 - The file is uploaded first, so a file stored earlier can get a thumbnail at any time. Listings say which files have one (`hasThumbnail`).
-- They are kept as `thumbnails/<first two characters>/<storage key>`, apart from the library. The database does not know about them.
+- They are kept as `thumbnails/<first two characters>/<random id>`, apart from the library. The file's row names the current one.
 - A thumbnail arrives in `incoming/` and replaces the earlier one in one step once its size and checksum match.
 - One may be at most `Storage__MaxThumbnailBytes` (256 KB). They do not count towards the user's limit.
 - Erasing a file erases its thumbnail, before its content. An erased file cannot get one.
+
+## Access and administration
+
+| Call | Effect |
+|---|---|
+| `GET /api/v1/account` | the caller's status, whether they are an admin, use, limits, retention and public key. A new caller becomes a request for access |
+| `PUT /api/v1/account/settings` | `{deletedRetentionDays}`, 1 to 3650, or null for the server's |
+| `GET /api/v1/admin/overview` | disk, totals, users waiting or near their limit, limits in effect and as set, version |
+| `GET /api/v1/admin/users` | everyone, with what they use. Never files or their names |
+| `POST /api/v1/admin/users/{id}/approve`, `decline`, `remove` | approving also undoes the other two |
+| `PUT /api/v1/admin/limits`, `users/{id}/limits` | `{storageLimitBytes, fileLimitBytes}`: null for the default, -1 for none |
+
+- Calls for files and records are refused with 403 `approval_pending`, `access_declined` or `access_removed`. This is checked on every request.
+- A limit of a user's own comes first, then the one an admin set for everyone, then the server's settings.
+- A removed user's files and records are erased `Access__RemovedRetentionDays` (30) after the removal, by the hourly clean-up. A user named an admin since is approved again instead.
+
+## Encryption
+
+`ENCRYPTION_API.md` has the calls, the layout on disk and how work is picked up after a crash. In short:
+
+- The server stores the user's age public key and never has a private key. Clients decrypt. The server encrypts only when encryption is turned on for data it already holds.
+- `EncryptionManager` does that work, one item at a time, run by a background worker every few seconds. It also serves key replacement, where the device rewrites each item's age header and the server keeps the payload.
+- Every change of stored bytes writes a new copy, points the row at it, then deletes the old one, which the row notes until it is gone (`ReplacedCopyEngine`). Names are worked out from the item and the key, so work that stopped halfway is done again in place.
+- `AgeEngine` writes the age format with BouncyCastle and reads headers. It cannot decrypt.
+- Sizes and checksums are of the stored bytes.
+- A resumed upload must continue the same bytes, so a client either encrypts the same content to the same bytes, as the iPhone app does, or keeps the encrypted copy until the upload is done. `FreeHold-Content-Tag` (64 lowercase hex characters, such as an HMAC of the plain content) comes back as `contentTag` in listings, to recognise content already sent.
 
 ## Deleting
 
@@ -169,20 +196,39 @@ An erase cut short, by a crash or a full disk, is finished when the client asks 
 
 ## Contact and calendar sync
 
-The server detects changes without reading content. Each record has:
+The server detects changes without reading content. `{kind}` is `contacts` or `events`. `ENCRYPTION_API.md` has what an encrypted account adds.
+
+| Call | Effect |
+|---|---|
+| `GET /api/v1/sync/{kind}?after=&limit=` | `{records, next, more}`: what changed after a version, deletes included. Start at 0 |
+| `PUT /api/v1/sync/{kind}/{id}` | `{content, editedAt, baseVersion}` adds, changes or brings back a record |
+| `DELETE /api/v1/sync/{kind}/{id}?editedAt=&baseVersion=` | deletes it, keeping the content |
+| `GET /api/v1/sync/{kind}/replaced`, `DELETE .../replaced/{entryId}` | versions kept from a conflict, and erasing one |
+| `DELETE /api/v1/sync/{kind}/deleted/{id}` | erases a deleted record for good |
 
 | Field | Purpose |
 |---|---|
-| Internal ID (sequential) | Database key; never leaves the server |
-| Public ID (random GUID) | Identifies the record to clients |
-| Version | Increases with every change |
-| Edit time | When the user made the change; the last update wins |
-| Deleted flag | Lets a delete sync and be undone |
-| Content | The whole record, encrypted by the client if encryption is on |
+| `id` | random GUID the client chooses |
+| `version` | rises with every change to any of the user's records |
+| `editedAt` | when the user made the change |
+| `contentEditedAt` | when the content was edited; a delete leaves it |
+| `deletedAt` | lets a delete sync and be undone |
+| `content` | the whole record as base64, encrypted by the client if the account is |
 
-- A client asks for everything changed since its last sync.
-- A client sends the version it started from, so the server can tell when another device changed the record first.
+- The last change to arrive wins. When it did not start from the current version, the version it replaced is kept until the user's retention ends.
+- Each record's content is a file of its own under `records/`; the database holds only what is needed to sync it.
+- Deleted records are erased after the user's retention, leaving an empty `content`. The row and its version stay, so a device that was away longer still learns of the delete.
+- A page holds at most 4 MB of content, or one record. Ask again while `more` is true.
+- A record is at most `Sync__MaxRecordBytes` (10 MB), only to guard against abuse. Records and kept versions count towards the user's storage limit, and saving one is refused with 507 `user_limit_reached` when it does not fit.
 - Clients find duplicates themselves, since only they can read the content.
+
+## Memory
+
+The server is meant to run on a small computer: 512 MB is enough, also with many large records.
+
+- A request whose body or answer can hold whole records takes a turn (`[LargeContent]`), one for each 160 MB the server may use, at most 8. Others wait; none are refused. A body still arriving, and an answer still being sent, wait in `spool/` under the storage folder, so a slow client holds no turn. It is emptied at start.
+- A `byte[]` in a request is not validated element by element.
+- Kestrel must never buffer an answer that has not started, or running out of memory can make answers hold each other's bytes (`UseOwnResponseBuffers`, which says why).
 
 ## Outside the layers
 

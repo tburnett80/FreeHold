@@ -23,6 +23,7 @@ public sealed class FileManagerTests
     private readonly Mock<IFileIndexAccessor> _index = new();
     private readonly Mock<IFileContentAccessor> _contents = new();
     private readonly Mock<IThumbnailAccessor> _thumbnails = new();
+    private readonly Mock<IRecordAccessor> _records = new();
     private readonly Mock<TimeProvider> _time = new();
     private readonly FileManager _manager;
 
@@ -30,6 +31,7 @@ public sealed class FileManagerTests
     {
         _time.Setup(t => t.GetUtcNow()).Returns(Now);
         SetUser(new UserRecord(UserId, null));
+        _users.Setup(u => u.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([new UserRecord(UserId, null)]);
         SetStaged(Bytes.Length, SHA256.HashData(Bytes));
         SetupCommit().ReturnsAsync("7/Undated/a.jpg");
         SetAdd(AddFileOutcome.Added);
@@ -40,7 +42,13 @@ public sealed class FileManagerTests
             _contents.Object,
             _thumbnails.Object,
             new LibraryPathEngine(),
-            new UploadLimits(MaxFileBytes, MaxUserBytes), new BinRetention(TimeSpan.FromDays(30)),
+            new AgeEngine(),
+            new Mock<IReplacedCopyEngine>().Object,
+            new LimitEngine(_users.Object, new UploadLimits(MaxFileBytes, MaxUserBytes)),
+            new BinRetention(TimeSpan.FromDays(30)),
+            new RemovedRetention(TimeSpan.FromDays(10)),
+            _records.Object,
+            new AccessSettings(["boss"], ["boss@example.test"], true),
             new UploadRetention(TimeSpan.FromDays(7)),
             _time.Object,
             NullLogger<FileManager>.Instance);
@@ -495,11 +503,47 @@ public sealed class FileManagerTests
             .ReturnsAsync([last]);
         _index.Setup(i => i.MarkErasedAsync(UserId, It.IsAny<Guid>(), Now, It.IsAny<CancellationToken>()))
             .ReturnsAsync(true);
+        _index.Setup(i => i.FindAsync(UserId, It.IsAny<Guid>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((long _, Guid id, CancellationToken _) => Record(id, Bytes) with { ErasedAt = Now });
 
         await _manager.EmptyBinAsync(Caller, TestContext.CancellationToken);
 
         _contents.Verify(
             c => c.EraseAsync(It.IsAny<Guid>(), It.IsAny<string?>(), CancellationToken.None), Times.Exactly(101));
+    }
+
+    [TestMethod]
+    [DataRow("boss", null, false)]
+    [DataRow("someone", "Boss@example.test", false)]
+    [DataRow("someone", "other@example.test", true)]
+    public async Task EraseExpiredAsync_RemovedLongAgo_IsErasedUnlessNamedAnAdmin(
+        string subject, string? email, bool erased)
+    {
+        var user = new UserRecord(
+            UserId, null, Status: UserStatus.Removed, Email: email, StatusChangedAt: Now.AddDays(-11),
+            Subject: subject);
+        _users.Setup(u => u.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([user]);
+        _index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+
+        await _manager.EraseExpiredAsync(TestContext.CancellationToken);
+
+        _index.Verify(
+            i => i.MarkAllErasedAsync(UserId, Now, It.IsAny<CancellationToken>()), erased ? Times.Once() : Times.Never());
+        _users.Verify(
+            u => u.SetStatusAsync(UserId, UserStatus.Approved, Now, It.IsAny<CancellationToken>()),
+            erased ? Times.Never() : Times.Once());
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_KeyStoredWhileTheFileArrived_IsRefusedAndRemoved()
+    {
+        SetAdd(AddFileOutcome.EncryptionRequired);
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.EncryptionRequired, result.Outcome);
+        _contents.Verify(
+            c => c.DeleteAsync(It.IsAny<Guid>(), "7/Undated/a.jpg", CancellationToken.None), Times.Once);
     }
 
     [TestMethod]
@@ -514,7 +558,7 @@ public sealed class FileManagerTests
         await _manager.EraseExpiredAsync(TestContext.CancellationToken);
 
         _index.Verify(
-            i => i.MarkExpiredErasedAsync(Now.AddDays(-30), Now, It.IsAny<CancellationToken>()), Times.Once);
+            i => i.MarkExpiredErasedAsync(UserId, Now.AddDays(-30), Now, It.IsAny<CancellationToken>()), Times.Once);
         _contents.Verify(c => c.EraseAsync(second.StorageKey, null, It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -714,9 +758,13 @@ public sealed class FileManagerTests
     public async Task EraseAsync_InTheBin_ErasesTheThumbnailBeforeTheContent()
     {
         var order = new List<string>();
-        var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now, ErasedAt = Now };
+        var thumbnail = Guid.NewGuid();
+        var file = Record(Guid.NewGuid(), Bytes) with
+        {
+            DeletedAt = Now, ErasedAt = Now, Thumbnail = new ThumbnailDetails(thumbnail, null, null, null),
+        };
         _index.Setup(i => i.FindAsync(UserId, file.PublicId, It.IsAny<CancellationToken>())).ReturnsAsync(file);
-        _thumbnails.Setup(t => t.DeleteAsync(file.StorageKey, CancellationToken.None))
+        _thumbnails.Setup(t => t.DeleteAsync(thumbnail, CancellationToken.None))
             .Callback(() => order.Add("thumbnail"))
             .Returns(Task.CompletedTask);
         _contents.Setup(c => c.EraseAsync(file.StorageKey, file.Path, CancellationToken.None))
@@ -731,9 +779,9 @@ public sealed class FileManagerTests
     [TestMethod]
     public async Task EraseExpiredAsync_ThumbnailCannotBeDeleted_KeepsTheContentForNextTime()
     {
-        var erased = new DeletedContent(Guid.NewGuid(), "7/Undated/a.jpg");
+        var erased = new DeletedContent(Guid.NewGuid(), "7/Undated/a.jpg", Guid.NewGuid());
         _index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([erased]);
-        _thumbnails.Setup(t => t.DeleteAsync(erased.StorageKey, It.IsAny<CancellationToken>()))
+        _thumbnails.Setup(t => t.DeleteAsync(erased.ThumbnailId!.Value, It.IsAny<CancellationToken>()))
             .ThrowsAsync(new IOException("no"));
 
         await _manager.EraseExpiredAsync(TestContext.CancellationToken);
@@ -746,9 +794,11 @@ public sealed class FileManagerTests
     [DataRow(false)]
     public async Task ListAsync_SaysWhichFilesHaveAThumbnail(bool has)
     {
-        var file = Record(Guid.NewGuid(), Bytes);
+        var file = Record(Guid.NewGuid(), Bytes) with
+        {
+            Thumbnail = has ? new ThumbnailDetails(Guid.NewGuid(), null, null, null) : null,
+        };
         _index.Setup(i => i.ListAsync(UserId, null, 2, null, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
-        _thumbnails.Setup(t => t.ExistsAsync(file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(has);
 
         var page = await _manager.ListAsync(Caller, null, 1, cancellationToken: TestContext.CancellationToken);
 

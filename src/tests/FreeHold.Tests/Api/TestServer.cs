@@ -50,6 +50,7 @@ internal sealed class TestServer : WebApplicationFactory<Program>
         // What the server asks of the database as it starts.
         Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
         Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        Users.Setup(u => u.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
     }
 
     /// <summary>Set to use the real database accessors. Nothing connects until they are used.</summary>
@@ -80,13 +81,27 @@ internal sealed class TestServer : WebApplicationFactory<Program>
         string issuer = Issuer,
         string audience = Audience,
         bool expired = false,
-        SecurityKey? key = null)
+        SecurityKey? key = null,
+        string? email = null,
+        bool emailVerified = true,
+        string? name = null)
     {
         var year = expired ? 2001 : 2100;
         var claims = new Dictionary<string, object>();
         if (subject is not null)
         {
             claims["sub"] = subject;
+        }
+
+        if (email is not null)
+        {
+            claims["email"] = email;
+            claims["email_verified"] = emailVerified;
+        }
+
+        if (name is not null)
+        {
+            claims["name"] = name;
         }
 
         return new JsonWebTokenHandler().CreateToken(new SecurityTokenDescriptor
@@ -114,6 +129,9 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
         builder.UseSetting("Storage:RootPath", StorageRoot);
         builder.UseSetting("Storage:MinFreeBytes", 0.ToString(CultureInfo.InvariantCulture));
+
+        // Open, so that tests of other things need no admin. Tests of approval turn it on.
+        builder.UseSetting("Access:RequireApproval", "false");
         foreach (var (setting, value) in _settings)
         {
             builder.UseSetting(setting, value);
@@ -127,6 +145,10 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
         builder.ConfigureTestServices(services =>
         {
+            // The database is shared between tests and each has its own storage, so no server may work on accounts
+            // unasked. Tests run IEncryptionManager.ProcessPendingAsync themselves.
+            services.Remove(services.Single(s => s.ImplementationType?.Name == "EncryptionWorker"));
+
             if (DatabaseConnection is null)
             {
                 services.Replace(ServiceDescriptor.Singleton(Users.Object));

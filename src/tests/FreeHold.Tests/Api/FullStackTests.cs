@@ -53,7 +53,11 @@ public sealed class FullStackTests : IDisposable
 
         Assert.AreEqual(3, results.Count(r => r == HttpStatusCode.Created));
         Assert.AreEqual(5, results.Count(r => r == HttpStatusCode.InsufficientStorage));
-        Assert.HasCount(3, Directory.GetFiles(_server.StorageRoot, "*", SearchOption.AllDirectories));
+        // Not counting erased/, where the server's clean-up records what other tests on this database erased.
+        var erased = Path.Combine(_server.StorageRoot, "erased") + Path.DirectorySeparatorChar;
+        Assert.HasCount(3, Directory.GetFiles(_server.StorageRoot, "*", SearchOption.AllDirectories)
+            .Where(f => !f.StartsWith(erased, StringComparison.Ordinal))
+            .ToList());
     }
 
     private async Task<HttpStatusCode> UploadAsync(HttpClient client, Guid id, byte[] bytes, string? folder = null)

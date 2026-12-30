@@ -7,6 +7,34 @@ Each change to `main` publishes `ghcr.io/tburnett80/freehold` for x64 and 64-bit
 
 The version is also built into the server and is on the image's `org.opencontainers.image.version` label. It comes from the commit subjects since the last tag, so write them as one-line Conventional Commits (`feat: ...`, `fix: ...`, `feat!: ...` for a breaking change). Before 1.0, a breaking change raises the middle number and anything else the last one. Afterwards a breaking change raises the first, `feat` the middle and anything else the last. A tag pushed by hand, such as `v1.0.0`, publishes that number.
 
+## Administration
+
+Open `https://<your server>/admin/` and sign in as a named admin to approve people, set limits, remove users and see storage use. Your provider needs a public client that uses PKCE, allows that redirect address and your server's origin, and issues tokens for `Authentication__Audience`.
+
+## Encryption
+
+Each user chooses whether their data is encrypted. Their device holds the private key; the server only ever has the public one, and cannot recover data whose key is lost. No outside expert has audited this encryption.
+
+A user can get their files back without the server or its database, from a copy of the storage folder and their private key, with [age](https://age-encryption.org) and `jq` installed:
+
+```bash
+scripts/rebuild-encrypted.sh key.txt /path/to/storage 1 rebuilt
+```
+
+The number is the user's folder under `library/`. The script cannot tell items in Recently deleted from live ones.
+
+## Licenses
+
+See [LICENSE](LICENSE), and [the third-party notices](src/THIRD-PARTY-NOTICES.txt), which are also published with the server.
+
+## Memory
+
+The server runs in 512 MB. With less than it needs for many large contacts at once, requests wait their turn.
+
+## Upgrading
+
+The server never changes an existing database. A version that needs new tables does not start on an old one.
+
 ## Settings
 
 Set these as environment variables on the container.
@@ -18,6 +46,11 @@ Set these as environment variables on the container.
 | `Authentication__ClientId` | Client that the mobile apps sign in as at your provider. The server tells it to them | required |
 | `ConnectionStrings__FreeHold` | Database connection string. For SQLite, the database file, as `Data Source=` and a full path | SQLite: `freehold.db` in `Storage__RootPath` (`/data/freehold.db`). Others: required |
 | `Database__Provider` | `Sqlite`, `PostgreSql` or `SqlServer` | `Sqlite` |
+| `Admin__Emails__0`, `Admin__Subjects__0` | Who runs the server, by verified email address or by subject at the provider. Add `__1` and so on for more | at least one, unless approval is off |
+| `Admin__ClientId` | Client that the admin page signs in as. Its redirect address is `https://<your server>/admin/` | `Authentication__ClientId` |
+| `Access__RequireApproval` | New users wait for an admin. `false` lets anyone who can sign in use the server | `true` |
+| `Access__RemovedRetentionDays` | Days a removed user's data is kept | 30 |
+| `Sync__MaxRecordBytes` | The largest contact or calendar entry, photo included, as sent. A guard against abuse, at most 20 MB | 10 MB |
 | `Storage__RootPath` | Folder for file content. Mount a volume here | `/data` |
 | `Storage__MaxFileBytes` | Largest file a user can upload | 1 GB |
 | `Storage__MaxUserBytes` | Most a user can store in total | 10 GB |
@@ -28,4 +61,4 @@ Set these as environment variables on the container.
 
 With SQLite, the server creates the database file and its tables when the file is missing, so there is nothing to set up: give it the three `Authentication__` settings and a volume at `/data`, which holds the database and the files. A folder of this computer mounted there must be writable by user 1654. The server never changes an existing database.
 
-For PostgreSQL and SQL Server, the server does not create the tables. The `database/` folder beside this repository has an image for each that does; see the README in each folder there.
+For PostgreSQL and SQL Server, the server does not create the tables. The `database/` folder beside this repository has a script that installs them into an empty database (`install.sh`), and an image for each that comes with them.

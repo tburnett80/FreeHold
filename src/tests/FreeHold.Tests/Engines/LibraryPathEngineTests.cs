@@ -153,4 +153,19 @@ public sealed class LibraryPathEngineTests
     {
         Assert.AreEqual(expected, _engine.FolderOf(path));
     }
+
+    [TestMethod]
+    [DataRow("7/2003/01/a.jpg", "2003-01-31T23:30:00-05:00", null)]
+    [DataRow("7/Undated/a.jpg", null, null)]
+    [DataRow("7/undated/a.jpg", null, null)]
+    [DataRow("content/a1b2", null, null)]
+    [DataRow("7/2003/02/a.jpg", "2003-01-31T23:30:00-05:00", "2003/02")]
+    [DataRow("7/Family/Scans/a.jpg", "2003-01-31T23:30:00-05:00", "Family/Scans")]
+    [DataRow("7/2003/01/a.jpg", null, "2003/01")]
+    public void ChosenFolder_OnlyTheUsersOwn_IsGiven(string path, string? takenAt, string? expected) =>
+        Assert.AreEqual(
+            expected,
+            _engine.ChosenFolder(
+                path,
+                takenAt is null ? null : DateTimeOffset.Parse(takenAt, System.Globalization.CultureInfo.InvariantCulture)));
 }

@@ -74,3 +74,41 @@ public sealed class StorageOptions
     [Range(0, long.MaxValue)]
     public long MinFreeBytes { get; set; } = 1 * Gibibyte;
 }
+
+/// <summary>Who may use the server.</summary>
+public sealed class AccessOptions
+{
+    public const string Section = "Access";
+
+    /// <summary>False lets anyone who can sign in use the server.</summary>
+    public bool RequireApproval { get; set; } = true;
+
+    /// <summary>How many days a removed user's data is kept before it is erased.</summary>
+    [Range(0, 3650)]
+    public int RemovedRetentionDays { get; set; } = 30;
+}
+
+/// <summary>The people who run the server. There are none unless they are named here.</summary>
+public sealed class AdminOptions
+{
+    public const string Section = "Admin";
+
+    /// <summary>Their subjects at the sign-in provider.</summary>
+    public string[] Subjects { get; set; } = [];
+
+    /// <summary>Their email addresses, which the provider must have verified.</summary>
+    public string[] Emails { get; set; } = [];
+
+    /// <summary>The client the admin page signs in as. Unset, the apps' client.</summary>
+    public string? ClientId { get; set; }
+}
+
+/// <summary>Limits on contacts and calendar entries.</summary>
+public sealed class SyncOptions
+{
+    public const string Section = "Sync";
+
+    // A record is held whole in memory. As base64 in a request, 20 MB still fits the web server's own limit.
+    [Range(1, 20 * 1024 * 1024)]
+    public int MaxRecordBytes { get; set; } = 10 * 1024 * 1024;
+}

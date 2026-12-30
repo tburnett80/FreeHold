@@ -14,6 +14,8 @@ var host = Environment.GetEnvironmentVariable(lanVariable) is { Length: > 0 } la
 
 var keycloak = builder.AddContainer("keycloak", "quay.io/keycloak/keycloak", "26.8.4")
     .WithArgs("start-dev", "--import-realm")
+    // The realm allows the admin page to sign in at this address as well as at localhost.
+    .WithEnvironment("FREEHOLD_HOST", host)
     .WithBindMount(Path.Combine(repository, "dev", "keycloak"), "/opt/keycloak/data/import", isReadOnly: true)
     .WithHttpEndpoint(port: 8081, targetPort: 8080)
     .WithEndpoint("http", endpoint => endpoint.TargetHost = host)
@@ -39,6 +41,9 @@ builder.AddDotnetProject("api", "../FreeHold.Api/FreeHold.Api.csproj")
     .WithEnvironment("Authentication__Authority", $"http://{host}:8081/realms/freehold")
     .WithEnvironment("Authentication__Audience", "freehold-api")
     .WithEnvironment("Authentication__ClientId", "freehold-app")
+    // The dev realm's admin, who approves everyone else at /admin/.
+    .WithEnvironment("Admin__Emails__0", "test-admin@example.test")
+    .WithEnvironment("Admin__ClientId", "freehold-admin")
     .WithEnvironment("Storage__RootPath", Path.Combine(repository, ".data"))
     .WithHttpHealthCheck("/health")
     .WaitFor(keycloak)

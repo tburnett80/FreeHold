@@ -114,6 +114,133 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         }
     }
 
+    public async Task<StagedContent> CreateAsync(
+        string path, Func<Stream, CancellationToken, Task> write, CancellationToken cancellationToken = default)
+    {
+        var target = LibraryPath(path);
+        if (new DriveInfo(_root).AvailableFreeSpace < settings.MinFreeBytes)
+        {
+            throw new StorageFullException();
+        }
+
+        var staged = await DurableFiles.WriteAsync(
+            Path.Combine(_root, "incoming"), target, write, cancellationToken);
+        return staged;
+    }
+
+    public Task<Stream> OpenStagedAsync(Guid storageKey, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult<Stream>(File.OpenRead(StagedPath(storageKey)));
+    }
+
+    public async Task WriteInfoAsync(
+        string path, ReadOnlyMemory<byte> info, CancellationToken cancellationToken = default) =>
+        await DurableFiles.WriteAsync(
+            Path.Combine(_root, "incoming"),
+            LibraryPath(InfoPath(path)),
+            (file, cancel) => file.WriteAsync(info, cancel).AsTask(),
+            cancellationToken);
+
+    public async Task<byte[]?> ReadInfoAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var info = LibraryPath(InfoPath(path));
+        return File.Exists(info) ? await File.ReadAllBytesAsync(info, cancellationToken) : null;
+    }
+
+    public Task RemoveAsync(string path, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var full = LibraryPath(path);
+        try
+        {
+            lock (_naming)
+            {
+                foreach (var file in IsEncryptedName(path) ? new[] { full, LibraryPath(InfoPath(path)) } : [full])
+                {
+                    if (File.Exists(file))
+                    {
+                        File.Delete(file);
+                    }
+                }
+
+                // The folders of the old names go too, up to the user's own.
+                var library = Path.Combine(_root, "library");
+                for (var folder = Path.GetDirectoryName(full)!;
+                    Path.GetDirectoryName(folder) is { } above && above != library && folder != library;
+                    folder = above)
+                {
+                    if (!Directory.Exists(folder) || Directory.EnumerateFileSystemEntries(folder).Any())
+                    {
+                        break;
+                    }
+
+                    Directory.Delete(folder);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw new IOException($"Could not remove replaced content ({exception.GetType().Name}).", exception.HResult);
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task DiscardUploadsAsync(long userId, CancellationToken cancellationToken = default)
+    {
+        var incoming = new DirectoryInfo(Path.Combine(_root, "incoming"));
+        if (!incoming.Exists)
+        {
+            return Task.CompletedTask;
+        }
+
+        var prefix = string.Create(CultureInfo.InvariantCulture, $"{userId}-");
+        foreach (var file in incoming.EnumerateFiles($"{prefix}*"))
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var claim = new Claim();
+
+            // One being received is stopped when it ends, as the file is then refused.
+            if (_receiving.TryAdd(file.FullName, claim))
+            {
+                try
+                {
+                    file.Delete();
+                }
+                finally
+                {
+                    Release(file.FullName, claim);
+                }
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task DeleteTemporaryAsync(CancellationToken cancellationToken = default)
+    {
+        var incoming = new DirectoryInfo(Path.Combine(_root, "incoming"));
+        if (incoming.Exists)
+        {
+            foreach (var file in incoming.EnumerateFiles($"{DurableFiles.TemporaryPrefix}*"))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                file.Delete();
+            }
+        }
+
+        return Task.CompletedTask;
+    }
+
+    public Task<StorageSpace> GetSpaceAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var drive = new DriveInfo(_root);
+        return Task.FromResult(new StorageSpace(drive.TotalSize, drive.AvailableFreeSpace, settings.MinFreeBytes));
+    }
+
     public Task<long> GetReceivedLengthAsync(
         long userId, Guid publicId, CancellationToken cancellationToken = default)
     {
@@ -331,6 +458,15 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
                 var empty = erased + ".empty";
                 File.Create(empty).Dispose();
                 File.Move(empty, erased, overwrite: true);
+
+                if (path is not null && IsEncryptedName(path))
+                {
+                    var info = LibraryPath(InfoPath(path));
+                    if (File.Exists(info))
+                    {
+                        File.Delete(info);
+                    }
+                }
             }
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -492,6 +628,17 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             ? full
             : throw new InvalidOperationException("A path led out of the library.");
     }
+
+    // "<user>/<xx>/<32 hex characters starting xx>.age", as encrypted content is stored.
+    private static bool IsEncryptedName(string path) =>
+        path.Split('/') is [_, var shard, var name]
+        && shard.Length == 2
+        && name.Length == 36
+        && name.EndsWith(".age", StringComparison.Ordinal)
+        && name.StartsWith(shard, StringComparison.Ordinal)
+        && name.AsSpan(0, 32).IndexOfAnyExcept("0123456789abcdef") < 0;
+
+    private static string InfoPath(string path) => $"{path[..^".age".Length]}.info.age";
 
     internal static bool IsDiskFull(IOException exception) => DiskFullErrors.Contains(exception.HResult);
 

@@ -22,7 +22,11 @@ public sealed record UploadRequest(
     DateTimeOffset? TakenAt = null,
     Guid? GroupId = null,
     long Offset = 0,
-    string? Folder = null);
+    string? Folder = null,
+    string? ContentTag = null,
+    string? Key = null,
+    byte[]? Info = null,
+    Guid? EditOf = null);
 
 public enum UploadOutcome
 {
@@ -54,18 +58,36 @@ public enum UploadOutcome
 
     /// <summary>A file has the name of the chosen folder, or the folder is a link.</summary>
     FolderUnavailable,
+
+    /// <summary>A public key was stored while an unencrypted file arrived.</summary>
+    EncryptionRequired,
+
+    /// <summary>The file was encrypted to a key that is not the user's current one.</summary>
+    WrongKey,
+
+    /// <summary>What was sent as encrypted is not an age file for one X25519 recipient.</summary>
+    NotEncrypted,
+
+    /// <summary>The file this is an edit of is not one of the user's.</summary>
+    UnknownOriginal,
 }
 
 /// <param name="File">Set when the file is stored.</param>
 /// <param name="LimitBytes">The limit that was hit, if any.</param>
 /// <param name="OffsetBytes">How much of the file the server has, when the offset was wrong.</param>
 public sealed record UploadResult(
-    UploadOutcome Outcome, StoredFile? File = null, long? LimitBytes = null, long? OffsetBytes = null);
+    UploadOutcome Outcome,
+    StoredFile? File = null,
+    long? LimitBytes = null,
+    long? OffsetBytes = null,
+    string? CurrentKey = null);
 
+/// <param name="Name">Null for an encrypted file, as are its type, when it was taken and its folder.</param>
+/// <param name="Info">The encrypted details file of an encrypted file.</param>
 public sealed record StoredFile(
     Guid Id,
-    string Name,
-    string ContentType,
+    string? Name,
+    string? ContentType,
     long SizeBytes,
     byte[] Sha256,
     DateTimeOffset UploadedAt,
@@ -74,7 +96,11 @@ public sealed record StoredFile(
     DateTimeOffset? DeletedAt = null,
     DateTimeOffset? EraseAt = null,
     bool HasThumbnail = false,
-    string? Folder = null);
+    string? Folder = null,
+    string? ContentTag = null,
+    Guid? EditOf = null,
+    string? Key = null,
+    byte[]? Info = null);
 
 /// <param name="Next">Pass as "after" to get the next page. Null on the last page.</param>
 public sealed record FilePage(IReadOnlyList<StoredFile> Files, Guid? Next);
@@ -87,7 +113,16 @@ public sealed record FileDownload(StoredFile File, Stream Content);
 /// <param name="FileId">The file the thumbnail shows.</param>
 /// <param name="Length">The size the client says the thumbnail has.</param>
 /// <param name="Sha256">The checksum the client says it has.</param>
-public sealed record ThumbnailUpload(UserIdentity User, Guid FileId, long Length, byte[] Sha256, Stream Content);
+public sealed record ThumbnailUpload(
+    UserIdentity User,
+    Guid FileId,
+    long Length,
+    byte[] Sha256,
+    Stream Content,
+    string? Key = null,
+    string? Code = null);
+
+public sealed record ThumbnailDownload(Stream Content, string? Key, string? Code);
 
 public enum ThumbnailOutcome
 {
@@ -100,6 +135,11 @@ public enum ThumbnailOutcome
     /// <summary>The content received does not match the stated size and checksum.</summary>
     ContentMismatch,
     ServerStorageFull,
+    WrongKey,
+    NotEncrypted,
+
+    /// <summary>The file is not encrypted yet.</summary>
+    EncryptionInProgress,
 }
 
 /// <summary>The largest thumbnail that is kept. Thumbnails do not count towards a user's limit.</summary>
@@ -110,6 +150,9 @@ public sealed record BinRetention(TimeSpan Period);
 
 /// <summary>How long an incomplete upload is kept after its last byte.</summary>
 public sealed record UploadRetention(TimeSpan Period);
+
+/// <summary>How long a removed user's data is kept before it is erased.</summary>
+public sealed record RemovedRetention(TimeSpan Period);
 
 /// <summary>Limits for users who have none of their own.</summary>
 public sealed record UploadLimits(long MaxFileBytes, long MaxUserBytes);

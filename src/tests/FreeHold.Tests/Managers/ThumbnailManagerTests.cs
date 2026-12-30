@@ -1,4 +1,5 @@
 using FreeHold.Core.Accessors;
+using FreeHold.Core.Engines;
 using FreeHold.Core.Managers;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
@@ -19,6 +20,8 @@ public sealed class ThumbnailManagerTests
     private readonly Mock<IUserAccessor> _users = new();
     private readonly Mock<IFileIndexAccessor> _index = new();
     private readonly Mock<IThumbnailAccessor> _thumbnails = new();
+    private static readonly Guid Stored = Guid.NewGuid();
+    private readonly Mock<IReplacedCopyEngine> _replaced = new();
     private readonly FileRecord _file = new(
         FileId, Guid.NewGuid(), "a.jpg", "image/jpeg", 4, Hash, new DateTimeOffset(2030, 1, 2, 3, 4, 5, TimeSpan.Zero));
     private readonly MemoryStream _content = new([1, 2, 3]);
@@ -30,10 +33,13 @@ public sealed class ThumbnailManagerTests
             .ReturnsAsync(new UserRecord(UserId, null));
         SetFile(_file);
         SetSaved().ReturnsAsync(true);
+        SetKept(true);
         _manager = new ThumbnailManager(
             _users.Object,
             _index.Object,
             _thumbnails.Object,
+            new AgeEngine(),
+            _replaced.Object,
             new ThumbnailLimits(MaxBytes),
             NullLogger<ThumbnailManager>.Instance);
     }
@@ -43,15 +49,68 @@ public sealed class ThumbnailManagerTests
     [TestMethod]
     [DataRow(false)]
     [DataRow(true)]
-    public async Task SaveAsync_OwnFile_StoresItUnderTheFilesStorageKey(bool inTheBin)
+    public async Task SaveAsync_OwnFile_StoresItUnderANewIdAndNotesItOnTheFile(bool inTheBin)
     {
         SetFile(inTheBin ? _file with { DeletedAt = _file.CreatedAt } : _file);
+        var saved = Guid.Empty;
+        SetSaved().Callback((Guid id, Stream _, long _, byte[] _, CancellationToken _) => saved = id)
+            .ReturnsAsync(true);
 
         var outcome = await SaveAsync(MaxBytes);
 
         Assert.AreEqual(ThumbnailOutcome.Stored, outcome);
-        _thumbnails.Verify(
-            t => t.SaveAsync(_file.StorageKey, _content, MaxBytes, Hash, It.IsAny<CancellationToken>()), Times.Once);
+        _index.Verify(
+            i => i.SetThumbnailAsync(
+                UserId, FileId, new ThumbnailDetails(saved, null, null, null), null, CancellationToken.None),
+            Times.Once);
+        _thumbnails.Verify(t => t.DeleteAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [TestMethod]
+    [DataRow("age1key", null, null, ThumbnailOutcome.EncryptionInProgress)]
+    [DataRow(null, "age1key", "code", ThumbnailOutcome.WrongKey)]
+    public async Task SaveAsync_KeyDoesNotSuit_IsRefused(
+        string? userKey, string? sentKey, string? code, ThumbnailOutcome expected)
+    {
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new UserRecord(UserId, null, PublicKey: userKey));
+
+        var outcome = await _manager.SaveAsync(
+            new ThumbnailUpload(Caller, FileId, 3, Hash, _content, sentKey, code), TestContext.CancellationToken);
+
+        Assert.AreEqual(expected, outcome);
+        VerifyNotSaved();
+    }
+
+    [TestMethod]
+    [DataRow(null)]
+    [DataRow("other")]
+    public async Task SaveAsync_EncryptedFileWithoutTheKeyOrCode_IsRefused(string? sentKey)
+    {
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new UserRecord(UserId, null, PublicKey: "age1key"));
+        SetFile(_file with { EncryptionKey = "age1key" });
+
+        var outcome = await _manager.SaveAsync(
+            new ThumbnailUpload(Caller, FileId, 3, Hash, _content, sentKey, "code"), TestContext.CancellationToken);
+
+        Assert.AreEqual(ThumbnailOutcome.WrongKey, outcome);
+    }
+
+    [TestMethod]
+    public async Task SaveAsync_EncryptedButNotAnAgeFile_IsRefusedAndRemoved()
+    {
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new UserRecord(UserId, null, PublicKey: "age1key"));
+        SetFile(_file with { EncryptionKey = "age1key" });
+        _thumbnails.Setup(t => t.OpenAsync(It.IsAny<Guid>(), It.IsAny<CancellationToken>())).ReturnsAsync(_content);
+
+        var outcome = await _manager.SaveAsync(
+            new ThumbnailUpload(Caller, FileId, 3, Hash, _content, "age1key", "code"),
+            TestContext.CancellationToken);
+
+        Assert.AreEqual(ThumbnailOutcome.NotEncrypted, outcome);
+        _thumbnails.Verify(t => t.DeleteAsync(It.IsAny<Guid>(), CancellationToken.None), Times.Once);
     }
 
     [TestMethod]
@@ -99,15 +158,27 @@ public sealed class ThumbnailManagerTests
             .ReturnsAsync(true);
 
         Assert.AreEqual(ThumbnailOutcome.FileNotFound, await SaveAsync(3));
-        _thumbnails.Verify(t => t.DeleteAsync(_file.StorageKey, CancellationToken.None), Times.Once);
+        _thumbnails.Verify(t => t.DeleteAsync(It.IsAny<Guid>(), CancellationToken.None), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task SaveAsync_AnotherKeepsArrivingFirst_RemovesItsOwn()
+    {
+        SetKept(false);
+
+        Assert.AreEqual(ThumbnailOutcome.FileNotFound, await SaveAsync(3));
+        _thumbnails.Verify(t => t.DeleteAsync(It.IsAny<Guid>(), CancellationToken.None), Times.Once);
     }
 
     [TestMethod]
     public async Task OpenAsync_OwnFile_ReturnsItsThumbnail()
     {
-        _thumbnails.Setup(t => t.OpenAsync(_file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(_content);
+        SetFile(_file with { Thumbnail = new ThumbnailDetails(Stored, "key", "code", null) });
+        _thumbnails.Setup(t => t.OpenAsync(Stored, It.IsAny<CancellationToken>())).ReturnsAsync(_content);
 
-        Assert.AreSame(_content, await _manager.OpenAsync(Caller, FileId, TestContext.CancellationToken));
+        var download = await _manager.OpenAsync(Caller, FileId, TestContext.CancellationToken);
+
+        Assert.AreEqual(new ThumbnailDownload(_content, "key", "code"), download);
     }
 
     [TestMethod]
@@ -135,8 +206,37 @@ public sealed class ThumbnailManagerTests
         }
     }
 
+    [TestMethod]
+    public async Task DeleteAsync_ThumbnailChangingEveryTime_GivesUp()
+    {
+        SetFile(_file with { Thumbnail = new ThumbnailDetails(Stored) });
+
+        var deleted = await _manager.DeleteAsync(Caller, FileId, TestContext.CancellationToken);
+
+        Assert.IsFalse(deleted);
+        _index.Verify(
+            i => i.ClearThumbnailAsync(UserId, FileId, Stored, It.IsAny<CancellationToken>()), Times.Exactly(2));
+    }
+
+    [TestMethod]
+    public async Task DeleteAsync_NoThumbnail_ChangesNothing()
+    {
+        var deleted = await _manager.DeleteAsync(Caller, FileId, TestContext.CancellationToken);
+
+        Assert.IsFalse(deleted);
+        _index.Verify(
+            i => i.ClearThumbnailAsync(
+                It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<CancellationToken>()),
+            Times.Never);
+    }
+
     private void SetFile(FileRecord? file) =>
         _index.Setup(i => i.FindAsync(UserId, FileId, It.IsAny<CancellationToken>())).ReturnsAsync(file);
+
+    private void SetKept(bool kept) =>
+        _index.Setup(i => i.SetThumbnailAsync(
+                UserId, FileId, It.IsAny<ThumbnailDetails>(), It.IsAny<Guid?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(kept);
 
     private Moq.Language.Flow.ISetup<IThumbnailAccessor, Task<bool>> SetSaved() =>
         _thumbnails.Setup(t => t.SaveAsync(

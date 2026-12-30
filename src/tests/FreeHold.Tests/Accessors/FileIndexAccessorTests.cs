@@ -93,7 +93,7 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task AddAsync_FileWithoutOptionalValues_SendsNulls()
     {
-        var database = new FakeDatabase(UserId, 0L, 0L, null);
+        var database = new FakeDatabase(UserId, null, 0L, 0L, null);
 
         await Create(database).AddAsync(
             UserId, File with { TakenAt = null, Path = null, GroupId = null }, 100, TestContext.CancellationToken);
@@ -162,12 +162,12 @@ public abstract class FileIndexAccessorTests
         var first = Guid.NewGuid();
         var second = Guid.NewGuid();
         var database = new FakeDatabase(FakeDatabase.Rows(
-            [first.ToString(), "7/2029/12/a.jpg"], [second.ToString(), null]));
+            [first.ToString(), "7/2029/12/a.jpg", first.ToString()], [second.ToString(), null, null]));
 
         var deleted = await Create(database).ListErasedAsync(TestContext.CancellationToken);
 
         Assert.AreSequenceEqual(
-            new[] { new DeletedContent(first, "7/2029/12/a.jpg"), new DeletedContent(second, null) }, deleted);
+            new[] { new DeletedContent(first, "7/2029/12/a.jpg", first), new DeletedContent(second, null) }, deleted);
     }
 
     [TestMethod]
@@ -226,13 +226,35 @@ public abstract class FileIndexAccessorTests
     }
 
     [TestMethod]
+    public async Task MarkAllErasedAsync_DeletesThenErasesTheUsersFiles()
+    {
+        var database = new FakeDatabase(1, 1);
+
+        await Create(database).MarkAllErasedAsync(UserId, File.CreatedAt, TestContext.CancellationToken);
+
+        Assert.Contains("SET deleted_at", database.Log[0]);
+        Assert.Contains("SET erased_at", database.Log[1]);
+        Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
+    }
+
+    [TestMethod]
+    public async Task GetUsageAsync_MapsEveryUser()
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows([1L, 2L, 3L], [4L, 5L, 6L]));
+
+        var usage = await Create(database).GetUsageAsync(TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(new[] { new UserUsage(1, 2, 3), new UserUsage(4, 5, 6) }, usage);
+    }
+
+    [TestMethod]
     public async Task MarkExpiredErasedAsync_PassesBothTimes()
     {
         var database = new FakeDatabase(3);
         var cutoff = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
         await Create(database)
-            .MarkExpiredErasedAsync(cutoff, cutoff.AddDays(30), TestContext.CancellationToken);
+            .MarkExpiredErasedAsync(UserId, cutoff, cutoff.AddDays(30), TestContext.CancellationToken);
 
         Assert.AreEqual(cutoff, database.Parameters[0]["deleted_before"]);
         Assert.AreEqual(cutoff.AddDays(30), database.Parameters[0]["erased_at"]);
@@ -252,7 +274,7 @@ public abstract class FileIndexAccessorTests
     [DataRow(61L, AddFileOutcome.LimitReached)]
     public async Task AddAsync_ByUsedSpace_AddsOnlyWithinTheLimit(long used, AddFileOutcome expected)
     {
-        var database = new FakeDatabase(UserId, 0L, used, null);
+        var database = new FakeDatabase(UserId, null, 0L, used, null);
 
         var outcome = await Create(database)
             .AddAsync(UserId, File, 100, TestContext.CancellationToken);
@@ -267,7 +289,7 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task AddAsync_NewFile_SendsEveryColumn()
     {
-        var database = new FakeDatabase(UserId, 0L, 0L, null);
+        var database = new FakeDatabase(UserId, null, 0L, 0L, null);
 
         await Create(database).AddAsync(UserId, File, 100, TestContext.CancellationToken);
 
@@ -284,6 +306,10 @@ public abstract class FileIndexAccessorTests
             ["taken_at"] = "2029-12-31T23:00:00-05:00",
             ["path"] = File.Path,
             ["group_id"] = File.GroupId.ToString(),
+            ["content_tag"] = DBNull.Value,
+            ["content_tag_key"] = DBNull.Value,
+            ["encryption_key"] = DBNull.Value,
+            ["edit_of"] = DBNull.Value,
         };
         Assert.AreEquivalent(expected.ToList(), database.Parameters[^1].ToList());
     }
@@ -291,7 +317,7 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task AddAsync_IdAlreadyUsed_ChangesNothing()
     {
-        var database = new FakeDatabase(UserId, 1L);
+        var database = new FakeDatabase(UserId, null, 1L);
 
         var outcome = await Create(database)
             .AddAsync(UserId, File, 100, TestContext.CancellationToken);
@@ -343,7 +369,7 @@ public abstract class FileIndexAccessorTests
     public async Task EveryFileQuery_IsLimitedToTheUser()
     {
         var database = new FakeDatabase(
-            FakeDatabase.Rows(), FakeDatabase.Rows(), FakeDatabase.Rows(), 0L, UserId, 0L, 0L, null, UserId, 0L);
+            FakeDatabase.Rows(), FakeDatabase.Rows(), FakeDatabase.Rows(), 0L, UserId, null, 0L, 0L, null, UserId, 0L);
         var accessor = Create(database);
         var token = TestContext.CancellationToken;
 
@@ -357,7 +383,7 @@ public abstract class FileIndexAccessorTests
         Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
         foreach (var sql in database.Log.Where(sql => sql.Contains("FROM files")))
         {
-            var reads = sql.Split("FROM files").Length - 1;
+            var reads = System.Text.RegularExpressions.Regex.Count(sql, "FROM (files|records|record_versions)\\b");
             var filters = sql.Split("user_id = @user_id").Length - 1;
             Assert.AreEqual(reads, filters, sql);
         }
@@ -377,6 +403,16 @@ public abstract class FileIndexAccessorTests
             file.GroupId?.ToString(),
             file.DeletedAt,
             file.ErasedAt,
+            file.ContentTag,
+            file.ContentTagKey,
+            file.EncryptionKey,
+            file.EditOf?.ToString(),
+            file.Thumbnail?.Id.ToString(),
+            file.Thumbnail?.Key,
+            file.Thumbnail?.Code,
+            file.Thumbnail?.PayloadSha256 is { } payload ? Convert.ToHexStringLower(payload) : null,
+            file.ReplacedPath,
+            file.ReplacedThumbnailId?.ToString(),
         ];
 }
 

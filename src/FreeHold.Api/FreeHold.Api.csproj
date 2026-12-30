@@ -20,8 +20,15 @@
     <EmbeddedResource Include="Setup/sqlite-schema.sql" LogicalName="sqlite-schema.sql" />
   </ItemGroup>
 
+  <ItemGroup>
+    <!-- Goes wherever the server is published, as the licenses it names ask. -->
+    <Content Include="../THIRD-PARTY-NOTICES.txt" Link="THIRD-PARTY-NOTICES.txt" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <!-- Takes less memory, for a small computer, than the server collector that web projects get by default. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
   </PropertyGroup>
 
 </Project>
