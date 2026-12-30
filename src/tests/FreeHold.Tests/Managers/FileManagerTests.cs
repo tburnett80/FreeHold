@@ -22,6 +22,7 @@ public sealed class FileManagerTests
     private readonly Mock<IUserAccessor> _users = new();
     private readonly Mock<IFileIndexAccessor> _index = new();
     private readonly Mock<IFileContentAccessor> _contents = new();
+    private readonly Mock<IThumbnailAccessor> _thumbnails = new();
     private readonly Mock<TimeProvider> _time = new();
     private readonly FileManager _manager;
 
@@ -36,6 +37,7 @@ public sealed class FileManagerTests
             _users.Object,
             _index.Object,
             _contents.Object,
+            _thumbnails.Object,
             new LibraryPathEngine(),
             new UploadLimits(MaxFileBytes, MaxUserBytes), new BinRetention(TimeSpan.FromDays(30)),
             new UploadRetention(TimeSpan.FromDays(7)),
@@ -700,6 +702,52 @@ public sealed class FileManagerTests
             i => i.MarkDeletedAsync(
                 It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<DateTimeOffset>(), It.IsAny<CancellationToken>()),
             Times.Never);
+
+    [TestMethod]
+    public async Task EraseAsync_InTheBin_ErasesTheThumbnailBeforeTheContent()
+    {
+        var order = new List<string>();
+        var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now, ErasedAt = Now };
+        _index.Setup(i => i.FindAsync(UserId, file.PublicId, It.IsAny<CancellationToken>())).ReturnsAsync(file);
+        _thumbnails.Setup(t => t.DeleteAsync(file.StorageKey, CancellationToken.None))
+            .Callback(() => order.Add("thumbnail"))
+            .Returns(Task.CompletedTask);
+        _contents.Setup(c => c.EraseAsync(file.StorageKey, file.Path, CancellationToken.None))
+            .Callback(() => order.Add("content"))
+            .Returns(Task.CompletedTask);
+
+        await _manager.EraseAsync(Caller, file.PublicId, TestContext.CancellationToken);
+
+        Assert.AreSequenceEqual(new[] { "thumbnail", "content" }, order);
+    }
+
+    [TestMethod]
+    public async Task EraseExpiredAsync_ThumbnailCannotBeDeleted_KeepsTheContentForNextTime()
+    {
+        var erased = new DeletedContent(Guid.NewGuid(), "7/Undated/a.jpg");
+        _index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([erased]);
+        _thumbnails.Setup(t => t.DeleteAsync(erased.StorageKey, It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new IOException("no"));
+
+        await _manager.EraseExpiredAsync(TestContext.CancellationToken);
+
+        VerifyNothingErased();
+    }
+
+    [TestMethod]
+    [DataRow(true)]
+    [DataRow(false)]
+    public async Task ListAsync_SaysWhichFilesHaveAThumbnail(bool has)
+    {
+        var file = Record(Guid.NewGuid(), Bytes);
+        _index.Setup(i => i.ListAsync(UserId, null, 2, It.IsAny<CancellationToken>())).ReturnsAsync([file]);
+        _thumbnails.Setup(t => t.ExistsAsync(file.StorageKey, It.IsAny<CancellationToken>())).ReturnsAsync(has);
+
+        var page = await _manager.ListAsync(Caller, null, 1, TestContext.CancellationToken);
+
+        Assert.IsNotNull(page);
+        Assert.AreEqual(has, Assert.ContainsSingle(page.Files).HasThumbnail);
+    }
 
     private void VerifyNothingErased() =>
         _contents.Verify(

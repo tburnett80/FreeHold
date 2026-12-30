@@ -10,7 +10,8 @@ namespace FreeHold.Api.Controllers;
 
 [ApiController]
 [Route("api/v1/files")]
-public sealed class FilesController(IFileManager files) : ControllerBase
+public sealed class FilesController(
+    IFileManager files, IThumbnailManager thumbnails, ThumbnailLimits thumbnailLimits) : ControllerBase
 {
     private const int MaxNameLength = 1024;
     private const int MaxContentTypeLength = 255;
@@ -202,6 +203,81 @@ public sealed class FilesController(IFileManager files) : ControllerBase
         Response.Headers[ContentDigest.HeaderName] = ContentDigest.Format(download.File.Sha256);
         Response.Headers.XContentTypeOptions = "nosniff";
         return File(download.Content, download.File.ContentType, download.File.Name);
+    }
+
+    /// <summary>
+    /// Stores the thumbnail the client made of a file, replacing any there is. The server keeps the bytes as they are.
+    /// </summary>
+    /// <param name="id">The file's id. The file must be stored already.</param>
+    /// <param name="contentDigest">The thumbnail's SHA-256, as "sha-256=:base64:" (RFC 9530).</param>
+    [HttpPut("{id:guid}/thumbnail")]
+    [RawBody]
+    [DisableRequestSizeLimit] // The size limit is checked by the manager.
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status411LengthRequired)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status413PayloadTooLarge)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status507InsufficientStorage)]
+    public async Task<IActionResult> UploadThumbnailAsync(
+        Guid id,
+        [FromHeader(Name = ContentDigest.HeaderName), Required] string contentDigest,
+        CancellationToken cancellationToken = default)
+    {
+        if (Request.ContentLength is not { } length)
+        {
+            return Refuse(StatusCodes.Status411LengthRequired, "length_required", "Content-Length is required.");
+        }
+
+        if (length == 0)
+        {
+            return Refuse(StatusCodes.Status400BadRequest, "empty_thumbnail", "The thumbnail is empty.");
+        }
+
+        if (ContentDigest.ParseSha256(contentDigest) is not { } sha256)
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest, "invalid_digest", "Content-Digest must have a sha-256 value.");
+        }
+
+        var outcome = await thumbnails.SaveAsync(
+            new ThumbnailUpload(User.GetUserIdentity(), id, length, sha256, Request.Body), cancellationToken);
+
+        return outcome switch
+        {
+            ThumbnailOutcome.Stored => NoContent(),
+            ThumbnailOutcome.FileNotFound => Refuse(
+                StatusCodes.Status404NotFound, "file_not_found", "You have no file with this id."),
+            ThumbnailOutcome.TooLarge => Refuse(
+                StatusCodes.Status413PayloadTooLarge,
+                "thumbnail_too_large",
+                "The thumbnail is larger than this server accepts.",
+                thumbnailLimits.MaxBytes),
+            ThumbnailOutcome.ContentMismatch => Refuse(
+                StatusCodes.Status400BadRequest,
+                "content_mismatch",
+                "The content received does not match its stated size or checksum."),
+            ThumbnailOutcome.ServerStorageFull => Refuse(
+                StatusCodes.Status507InsufficientStorage, "server_storage_full", "The server's storage is full."),
+            _ => throw new InvalidOperationException($"Unknown thumbnail outcome: {outcome}."),
+        };
+    }
+
+    /// <summary>Downloads a file's thumbnail, also while the file is in the bin.</summary>
+    [HttpGet("{id:guid}/thumbnail")]
+    [ProducesResponseType<FileStreamResult>(StatusCodes.Status200OK, MediaTypeNames.Application.Octet)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    public async Task<IActionResult> DownloadThumbnailAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        var content = await thumbnails.OpenAsync(User.GetUserIdentity(), id, cancellationToken);
+        if (content is null)
+        {
+            return Refuse(StatusCodes.Status404NotFound, "thumbnail_not_found", "There is no thumbnail for this id.");
+        }
+
+        // What the bytes are is for the client to know: it may have encrypted them.
+        Response.Headers.XContentTypeOptions = "nosniff";
+        return File(content, MediaTypeNames.Application.Octet);
     }
 
     /// <summary>Moves a file to the bin. It can be restored until the server erases it.</summary>

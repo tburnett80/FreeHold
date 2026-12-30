@@ -120,6 +120,21 @@ Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `U
 - The path is stored with the file. Moving or renaming files by hand breaks downloads.
 - Files stored before the library have no path and stay in `content/`.
 
+## Thumbnails
+
+A client may give each stored file one thumbnail, which it makes itself. The server stores the bytes and gives them back as `application/octet-stream`: it never makes one or reads one, so a client can encrypt them.
+
+| Call | Effect |
+|---|---|
+| `PUT /api/v1/files/{id}/thumbnail` | stores or replaces it. Needs `Content-Length` and `Content-Digest`. 204 |
+| `GET /api/v1/files/{id}/thumbnail` | returns it, also while the file is in the bin. 404 `thumbnail_not_found` |
+
+- The file is uploaded first, so a file stored earlier can get a thumbnail at any time. Listings say which files have one (`hasThumbnail`).
+- They are kept as `thumbnails/<first two characters>/<storage key>`, apart from the library. The database does not know about them.
+- A thumbnail arrives in `incoming/` and replaces the earlier one in one step once its size and checksum match.
+- One may be at most `Storage__MaxThumbnailBytes` (256 KB). They do not count towards the user's limit.
+- Erasing a file erases its thumbnail, before its content. An erased file cannot get one.
+
 ## Deleting
 
 | Call | Effect |
@@ -132,7 +147,7 @@ Files are kept as `library/<user's internal id>/<year>/<month>/<name>`, or in `U
 
 A file in the bin is not listed or downloadable, stays where it is in the library, and still counts towards the user's limit. The server erases it after `Storage__DeletedRetentionDays` (30), checking as it starts and then every hour.
 
-Erasing marks the row first, so nothing can restore the file, then moves the content to `erased/<storage key>` and empties it, which frees its space. The empty file records that the content is gone: its old name in the library may since belong to a newer file, which erasing again must leave alone. Keep `erased/` with `library/` when copying or restoring storage. The row stays, because the server's database account cannot remove rows, and its id cannot be used again.
+Erasing marks the row first, so nothing can restore the file, then moves the content to `erased/<storage key>` and empties it, which frees its space. The empty file records that the content is gone: its old name in the library may since belong to a newer file, which erasing again must leave alone. Keep `erased/` and `thumbnails/` with `library/` when copying or restoring storage. The row stays, because the server's database account cannot remove rows, and its id cannot be used again.
 
 An erase cut short, by a crash or a full disk, is finished when the client asks again or at the next clean-up.
 

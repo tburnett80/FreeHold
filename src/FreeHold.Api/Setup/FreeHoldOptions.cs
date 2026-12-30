@@ -58,6 +58,10 @@ public sealed class StorageOptions
     [Range(1, long.MaxValue)]
     public long MaxUserBytes { get; set; } = 10 * Gibibyte;
 
+    /// <summary>The largest thumbnail kept for a file. Thumbnails do not count towards a user's limit.</summary>
+    [Range(1, long.MaxValue)]
+    public long MaxThumbnailBytes { get; set; } = 256 * 1024;
+
     /// <summary>How many days a deleted file stays in the bin before it is erased.</summary>
     [Range(1, 3650)]
     public int DeletedRetentionDays { get; set; } = 30;

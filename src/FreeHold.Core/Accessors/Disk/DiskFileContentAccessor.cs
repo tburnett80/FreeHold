@@ -416,6 +416,8 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
             : throw new InvalidOperationException("A path led out of the library.");
     }
 
+    internal static bool IsDiskFull(IOException exception) => DiskFullErrors.Contains(exception.HResult);
+
     private static string FileName(Guid storageKey) => storageKey.ToString("N", CultureInfo.InvariantCulture);
 
     /// <summary>A call's hold on an upload. Its token source has no timer, so it needs no disposing.</summary>

@@ -21,6 +21,7 @@ Set these as environment variables on the container.
 | `Storage__RootPath` | Folder for file content. Mount a volume here | `/data` |
 | `Storage__MaxFileBytes` | Largest file a user can upload | 1 GB |
 | `Storage__MaxUserBytes` | Most a user can store in total | 10 GB |
+| `Storage__MaxThumbnailBytes` | Largest thumbnail kept for a file. Thumbnails do not count towards a user's limit | 256 KB |
 | `Storage__DeletedRetentionDays` | Days a deleted file can still be restored | 30 |
 | `Storage__IncompleteUploadRetentionDays` | Days an interrupted upload can still be continued | 7 |
 | `Storage__MinFreeBytes` | Free disk space that uploads must leave | 1 GB |
