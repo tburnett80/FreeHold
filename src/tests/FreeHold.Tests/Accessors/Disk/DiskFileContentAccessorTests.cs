@@ -29,7 +29,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         var bytes = RandomNumberGenerator.GetBytes(size);
         using var content = new MemoryStream(bytes);
 
-        var staged = await _accessor.StageAsync(_key, content, size, TestContext.CancellationToken);
+        var staged = await _accessor.StageAsync(1, _key, _key, content, 0, size, TestContext.CancellationToken);
         await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
 
         Assert.AreEqual(size, staged.Length);
@@ -55,7 +55,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
     {
         using var content = new MemoryStream(new byte[10_000_000]);
 
-        var staged = await _accessor.StageAsync(_key, content, 10, TestContext.CancellationToken);
+        var staged = await _accessor.StageAsync(1, _key, _key, content, 0, 10, TestContext.CancellationToken);
 
         Assert.IsGreaterThan(10, staged.Length);
         Assert.IsLessThan(content.Length, content.Position);
@@ -67,7 +67,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         var accessor = new DiskFileContentAccessor(new DiskStorageSettings(_root, long.MaxValue));
 
         await Assert.ThrowsExactlyAsync<StorageFullException>(
-            () => accessor.StageAsync(_key, Stream.Null, 0, TestContext.CancellationToken));
+            () => accessor.StageAsync(1, _key, _key, Stream.Null, 0, 0, TestContext.CancellationToken));
 
         Assert.IsEmpty(StoredFiles());
     }
@@ -91,11 +91,11 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         try
         {
             await Assert.ThrowsExactlyAsync<StorageFullException>(
-                () => accessor.StageAsync(_key, content, free, TestContext.CancellationToken));
+                () => accessor.StageAsync(1, _key, _key, content, 0, free, TestContext.CancellationToken));
         }
         finally
         {
-            await accessor.DeleteAsync(_key, null, CancellationToken.None);
+            Assert.AreEqual(0, await accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken));
             File.Delete(Path.Combine(smallDisk, "other"));
         }
     }
@@ -107,7 +107,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
             Stream.Null, () => throw new IOException("client went away", 28));
 
         await Assert.ThrowsExactlyAsync<IOException>(
-            () => _accessor.StageAsync(_key, content, 5, TestContext.CancellationToken));
+            () => _accessor.StageAsync(1, _key, _key, content, 0, 5, TestContext.CancellationToken));
     }
 
     [TestMethod]
@@ -145,7 +145,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         {
             var key = Guid.NewGuid();
             using var content = new MemoryStream([value]);
-            await _accessor.StageAsync(key, content, 1, TestContext.CancellationToken);
+            await _accessor.StageAsync(1, key, key, content, 0, 1, TestContext.CancellationToken);
             paths.Add(await _accessor.CommitAsync(key, "1/2030/01", name, TestContext.CancellationToken));
         }
 
@@ -163,7 +163,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         foreach (var key in keys)
         {
             using var content = new MemoryStream([1]);
-            await _accessor.StageAsync(key, content, 1, TestContext.CancellationToken);
+            await _accessor.StageAsync(1, key, key, content, 0, 1, TestContext.CancellationToken);
         }
 
         var paths = await Task.WhenAll(keys.Select(key => Task.Run(
@@ -242,7 +242,7 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
         var newer = Guid.NewGuid();
         using var content = new MemoryStream([2]);
-        await _accessor.StageAsync(newer, content, 1, TestContext.CancellationToken);
+        await _accessor.StageAsync(1, newer, newer, content, 0, 1, TestContext.CancellationToken);
         Assert.AreEqual(path, await _accessor.CommitAsync(newer, "1/2030/01", "a.jpg", TestContext.CancellationToken));
 
         await _accessor.EraseAsync(_key, path, TestContext.CancellationToken);
@@ -287,13 +287,175 @@ public sealed class DiskFileContentAccessorTests : IDisposable
         Assert.DoesNotContain("holiday", failure.ToString());
     }
 
+    [TestMethod]
+    public async Task StageAsync_Interrupted_IsContinuedFromWhatArrived()
+    {
+        var bytes = RandomNumberGenerator.GetBytes(300_000);
+        await InterruptAsync(bytes[..200_000]);
+        var received = await _accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken);
+        using var rest = new MemoryStream(bytes[200_000..]);
+
+        var staged = await _accessor.StageAsync(
+            1, _key, _key, rest, received, bytes.Length, TestContext.CancellationToken);
+        var path = await _accessor.CommitAsync(_key, "1/2030/01", "a.jpg", TestContext.CancellationToken);
+
+        Assert.AreEqual(200_000, received);
+        Assert.AreEqual(bytes.Length, staged.Length);
+        Assert.AreSequenceEqual(SHA256.HashData(bytes), staged.Sha256);
+        Assert.AreSequenceEqual(
+            bytes,
+            await File.ReadAllBytesAsync(Path.Combine(_root, "library", path), TestContext.CancellationToken));
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task StageAsync_FromZeroAfterAnInterruption_StartsAgain()
+    {
+        await InterruptAsync([9, 9, 9]);
+
+        await StageAsync([1, 2]);
+
+        Assert.AreEqual(2, new FileInfo(Assert.ContainsSingle(StoredFiles())).Length);
+    }
+
+    [TestMethod]
+    [DataRow(1)]
+    [DataRow(4)]
+    public async Task StageAsync_WrongOffset_SaysWhereItStoppedAndKeepsIt(long offset)
+    {
+        await InterruptAsync([1, 2, 3]);
+
+        var refusal = await Assert.ThrowsExactlyAsync<OffsetMismatchException>(
+            () => _accessor.StageAsync(1, _key, _key, Stream.Null, offset, 10, TestContext.CancellationToken));
+
+        Assert.AreEqual(3, refusal.Received);
+        Assert.AreEqual(3, await _accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task GetReceivedLengthAsync_AnotherUsersUpload_IsNotSeen()
+    {
+        await InterruptAsync([1, 2, 3]);
+
+        Assert.AreEqual(0, await _accessor.GetReceivedLengthAsync(2, _key, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task StageAsync_ContinuedWhileBeingReceived_IsRefused()
+    {
+        Task<StagedContent>? second = null;
+        using var content = new CallbackStream(
+            new MemoryStream([1]),
+            () => second = _accessor.StageAsync(
+                1, _key, Guid.NewGuid(), Stream.Null, 1, 2, TestContext.CancellationToken));
+
+        await _accessor.StageAsync(1, _key, _key, content, 0, 1, TestContext.CancellationToken);
+
+        Assert.IsNotNull(second);
+        await Assert.ThrowsExactlyAsync<UploadInProgressException>(() => second);
+    }
+
+    [TestMethod]
+    public async Task StageAsync_WholeFileWhileBeingReceived_IsStagedApart()
+    {
+        var other = Guid.NewGuid();
+        using var rest = new MemoryStream([7, 8]);
+        Task<StagedContent>? second = null;
+        using var content = new CallbackStream(
+            new MemoryStream([1]),
+            () => second = _accessor.StageAsync(1, _key, other, rest, 0, 2, TestContext.CancellationToken));
+
+        var first = await _accessor.StageAsync(1, _key, _key, content, 0, 1, TestContext.CancellationToken);
+
+        Assert.IsNotNull(second);
+        Assert.AreEqual(2, (await second).Length);
+        Assert.AreEqual(1, first.Length);
+        Assert.HasCount(2, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task StageAsync_TooLittleFreeSpaceToContinue_KeepsWhatArrived()
+    {
+        await InterruptAsync([1, 2, 3]);
+        var accessor = new DiskFileContentAccessor(new DiskStorageSettings(_root, long.MaxValue));
+
+        await Assert.ThrowsExactlyAsync<StorageFullException>(
+            () => accessor.StageAsync(1, _key, _key, Stream.Null, 3, 10, TestContext.CancellationToken));
+
+        Assert.AreEqual(3, await accessor.GetReceivedLengthAsync(1, _key, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task DeleteAbandonedAsync_RemovesOnlyUploadsNotWrittenSince()
+    {
+        var cutOff = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var old = await InterruptedFileAsync(Guid.NewGuid(), cutOff.AddSeconds(-1));
+        var recent = await InterruptedFileAsync(Guid.NewGuid(), cutOff);
+
+        await _accessor.DeleteAbandonedAsync(cutOff, TestContext.CancellationToken);
+
+        Assert.IsFalse(File.Exists(old));
+        Assert.IsTrue(File.Exists(recent));
+    }
+
+    [TestMethod]
+    public async Task DeleteAbandonedAsync_UploadBeingReceived_IsLeftAlone()
+    {
+        await InterruptAsync([1]);
+        Task? cleanup = null;
+        using var content = new CallbackStream(
+            new MemoryStream([2]),
+            () => cleanup = _accessor.DeleteAbandonedAsync(DateTimeOffset.MaxValue, TestContext.CancellationToken));
+
+        var staged = await _accessor.StageAsync(1, _key, _key, content, 1, 2, TestContext.CancellationToken);
+
+        Assert.IsNotNull(cleanup);
+        await cleanup;
+        Assert.AreEqual(2, staged.Length);
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task DeleteAbandonedAsync_NothingEverReceived_DoesNothing()
+    {
+        await _accessor.DeleteAbandonedAsync(DateTimeOffset.MaxValue, TestContext.CancellationToken);
+
+        Assert.IsEmpty(StoredFiles());
+    }
+
+    private async Task InterruptAsync(byte[] arrived)
+    {
+        using var content = new CutOffStream(arrived);
+        await Assert.ThrowsExactlyAsync<IOException>(() => _accessor.StageAsync(
+            1, _key, _key, content, 0, arrived.Length + 100_000, TestContext.CancellationToken));
+    }
+
+    private async Task<string> InterruptedFileAsync(Guid id, DateTimeOffset lastWritten)
+    {
+        using var content = new CutOffStream([1]);
+        await Assert.ThrowsExactlyAsync<IOException>(
+            () => _accessor.StageAsync(1, id, id, content, 0, 2, TestContext.CancellationToken));
+        var path = Path.Combine(_root, "incoming", $"1-{id:N}");
+        File.SetLastWriteTimeUtc(path, lastWritten.UtcDateTime);
+        return path;
+    }
+
     private async Task StageAsync(byte[] bytes)
     {
         using var content = new MemoryStream(bytes);
-        await _accessor.StageAsync(_key, content, bytes.Length, TestContext.CancellationToken);
+        await _accessor.StageAsync(1, _key, _key, content, 0, bytes.Length, TestContext.CancellationToken);
     }
 
     private string[] StoredFiles() => Directory.GetFiles(_root, "*", SearchOption.AllDirectories);
+
+    /// <summary>Gives its bytes, then fails like a connection that was lost.</summary>
+    private sealed class CutOffStream(byte[] bytes) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Position < Length
+                ? base.ReadAsync(buffer, cancellationToken)
+                : throw new IOException("client went away");
+    }
 
     /// <summary>Runs an action once, before the first read.</summary>
     private sealed class CallbackStream(Stream inner, Action beforeFirstRead) : MemoryStream

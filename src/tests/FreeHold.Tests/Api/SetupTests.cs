@@ -233,7 +233,7 @@ public sealed class SetupTests
             upload.GetProperty("requestBody").GetProperty("content").GetProperty("application/octet-stream")
                 .GetProperty("schema").GetProperty("format").GetString());
         Assert.AreSequenceEqual(
-            new[] { "Content-Digest", "Content-Disposition", "FreeHold-Group", "FreeHold-Taken-At", "id" },
+            new[] { "Content-Digest", "Content-Disposition", "FreeHold-Group", "FreeHold-Taken-At", "id", "Upload-Offset" },
             upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
         Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);
     }

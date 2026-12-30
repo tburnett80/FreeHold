@@ -38,6 +38,7 @@ public sealed class FileManagerTests
             _contents.Object,
             new LibraryPathEngine(),
             new UploadLimits(MaxFileBytes, MaxUserBytes), new BinRetention(TimeSpan.FromDays(30)),
+            new UploadRetention(TimeSpan.FromDays(7)),
             _time.Object,
             NullLogger<FileManager>.Instance);
     }
@@ -563,6 +564,93 @@ public sealed class FileManagerTests
         }
     }
 
+    [TestMethod]
+    public async Task UploadAsync_Continued_PassesTheOffsetAndWholeLengthOn()
+    {
+        var request = Request() with { Offset = 3 };
+
+        var result = await _manager.UploadAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.Created, result.Outcome);
+        _contents.Verify(
+            c => c.StageAsync(
+                UserId, request.FileId, It.IsAny<Guid>(), request.Content, 3, Bytes.Length,
+                TestContext.CancellationToken),
+            Times.Once);
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_AlreadyBeingReceived_IsReported()
+    {
+        SetStageFailure(new UploadInProgressException());
+
+        var result = await _manager.UploadAsync(Request(), TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.UploadInProgress, result.Outcome);
+        VerifyNothingAdded();
+    }
+
+    [TestMethod]
+    public async Task UploadAsync_WrongOffset_SaysWhereItStopped()
+    {
+        SetStageFailure(new OffsetMismatchException(2));
+
+        var result = await _manager.UploadAsync(Request() with { Offset = 3 }, TestContext.CancellationToken);
+
+        Assert.AreEqual(UploadOutcome.OffsetMismatch, result.Outcome);
+        Assert.AreEqual(2, result.OffsetBytes);
+        VerifyNothingAdded();
+    }
+
+    [TestMethod]
+    public async Task GetUploadOffsetAsync_IncompleteUpload_IsWhatHasArrived()
+    {
+        var id = Guid.NewGuid();
+        _contents.Setup(c => c.GetReceivedLengthAsync(UserId, id, TestContext.CancellationToken)).ReturnsAsync(3);
+
+        Assert.AreEqual(3, await _manager.GetUploadOffsetAsync(Caller, id, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    [DataRow(false, 4)]
+    [DataRow(true, 0)]
+    public async Task GetUploadOffsetAsync_StoredFile_IsItsSizeUnlessDeleted(bool deleted, long expected)
+    {
+        var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = deleted ? Now : null };
+        SetFound(file);
+
+        Assert.AreEqual(
+            expected, await _manager.GetUploadOffsetAsync(Caller, file.PublicId, TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    public async Task GetUploadOffsetAsync_UnknownUser_IsZero()
+    {
+        _users.Setup(u => u.FindAsync(Caller.Issuer, Caller.Subject, It.IsAny<CancellationToken>()))
+            .ReturnsAsync((UserRecord?)null);
+
+        Assert.AreEqual(
+            0, await _manager.GetUploadOffsetAsync(Caller, Guid.NewGuid(), TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    [DataRow(false)]
+    [DataRow(true)]
+    public async Task EraseExpiredAsync_RemovesAbandonedUploads_AndCarriesOnWhenThatFails(bool fails)
+    {
+        _index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var setup = _contents.Setup(c => c.DeleteAbandonedAsync(Now.AddDays(-7), TestContext.CancellationToken));
+        if (fails)
+        {
+            setup.ThrowsAsync(new IOException("busy"));
+        }
+
+        await _manager.EraseExpiredAsync(TestContext.CancellationToken);
+
+        _contents.Verify(c => c.DeleteAbandonedAsync(Now.AddDays(-7), TestContext.CancellationToken), Times.Once);
+        _index.Verify(i => i.ListErasedAsync(TestContext.CancellationToken), Times.Once);
+    }
+
     private FileRecord Binned(bool erased = false)
     {
         var file = Record(Guid.NewGuid(), Bytes) with { DeletedAt = Now, ErasedAt = erased ? Now : null };
@@ -580,7 +668,8 @@ public sealed class FileManagerTests
 
     private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<StagedContent>> SetupStage() =>
         _contents.Setup(c => c.StageAsync(
-            It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(), It.IsAny<CancellationToken>()));
+            It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(),
+            It.IsAny<long>(), It.IsAny<CancellationToken>()));
 
     private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<string>> SetupCommit() =>
         _contents.Setup(c => c.CommitAsync(
@@ -612,7 +701,8 @@ public sealed class FileManagerTests
     private void VerifyNothingStaged() =>
         _contents.Verify(
             c => c.StageAsync(
-                It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(), It.IsAny<CancellationToken>()),
+                It.IsAny<long>(), It.IsAny<Guid>(), It.IsAny<Guid>(), It.IsAny<Stream>(), It.IsAny<long>(),
+                It.IsAny<long>(), It.IsAny<CancellationToken>()),
             Times.Never);
 
     private void VerifyNothingAdded() =>

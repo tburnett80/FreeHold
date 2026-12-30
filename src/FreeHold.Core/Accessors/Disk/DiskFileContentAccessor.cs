@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 
@@ -10,8 +11,9 @@ public sealed record DiskStorageSettings(string RootPath, long MinFreeBytes);
 
 /// <summary>
 /// Keeps content in "library", in folders and under names the caller chooses, and refuses any that lead out of it.
-/// Content still arriving is kept apart, named after its storage key. Register it as a singleton: its lock keeps two
-/// uploads from taking the same name.
+/// Content still arriving is kept apart in "incoming", named after its user and file, and once complete after its
+/// storage key. Register it as a singleton: it keeps two uploads from taking the same name, and two calls from
+/// receiving one upload.
 /// </summary>
 public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFileContentAccessor
 {
@@ -22,46 +24,113 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
 
     private readonly string _root = Path.GetFullPath(settings.RootPath);
     private readonly Lock _naming = new();
+    private readonly ConcurrentDictionary<string, bool> _receiving = new();
 
     public async Task<StagedContent> StageAsync(
-        Guid storageKey, Stream content, long expectedLength, CancellationToken cancellationToken = default)
+        long userId,
+        Guid publicId,
+        Guid storageKey,
+        Stream content,
+        long offset,
+        long expectedLength,
+        CancellationToken cancellationToken = default)
     {
-        var path = StagedPath(storageKey);
-        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-
-        if (new DriveInfo(_root).AvailableFreeSpace - expectedLength < settings.MinFreeBytes)
+        var path = IncomingPath(userId, publicId);
+        var claimed = _receiving.TryAdd(path, true);
+        if (!claimed)
         {
-            throw new StorageFullException();
-        }
-
-        await using var file = new FileStream(path, new FileStreamOptions
-        {
-            Mode = FileMode.CreateNew,
-            Access = FileAccess.Write,
-            Options = FileOptions.Asynchronous,
-            BufferSize = 0,
-        });
-
-        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        try
-        {
-            long length = 0;
-            int read;
-            while (length <= expectedLength && (read = await content.ReadAsync(buffer, cancellationToken)) > 0)
+            if (offset != 0)
             {
-                length += read;
-                hash.AppendData(buffer, 0, read);
-                await WriteAsync(file, buffer.AsMemory(0, read), cancellationToken);
+                throw new UploadInProgressException();
             }
 
-            Flush(file);
-            return new StagedContent(length, hash.GetHashAndReset());
+            // Another call has the upload. This one brings the whole file, so it is received apart, not to be
+            // continued.
+            path = StagedPath(storageKey);
+        }
+
+        try
+        {
+            var received = ReceivedLength(path);
+            if (offset != 0 && offset != received)
+            {
+                throw new OffsetMismatchException(received);
+            }
+
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            if (new DriveInfo(_root).AvailableFreeSpace - (expectedLength - offset) < settings.MinFreeBytes)
+            {
+                throw new StorageFullException();
+            }
+
+            StagedContent staged;
+            try
+            {
+                staged = await ReceiveAsync(path, content, offset, expectedLength, cancellationToken);
+            }
+            catch (StorageFullException)
+            {
+                // Gives the space back. A refusal above writes nothing, so what was received before is kept then.
+                File.Delete(path);
+                throw;
+            }
+
+            if (claimed && staged.Length >= expectedLength)
+            {
+                // Moved while this call still has the upload, so that a later one cannot change what is committed.
+                // The time starts again, so that the clean-up does not take it for an abandoned one.
+                File.SetLastWriteTimeUtc(path, DateTime.UtcNow);
+                File.Move(path, StagedPath(storageKey));
+            }
+
+            return staged;
         }
         finally
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            if (claimed)
+            {
+                _receiving.TryRemove(path, out _);
+            }
         }
+    }
+
+    public Task<long> GetReceivedLengthAsync(
+        long userId, Guid publicId, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        return Task.FromResult(ReceivedLength(IncomingPath(userId, publicId)));
+    }
+
+    public Task DeleteAbandonedAsync(DateTimeOffset notWrittenSince, CancellationToken cancellationToken = default)
+    {
+        var incoming = new DirectoryInfo(Path.Combine(_root, "incoming"));
+        if (!incoming.Exists)
+        {
+            return Task.CompletedTask;
+        }
+
+        foreach (var file in incoming.EnumerateFiles())
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            // An upload being received is left alone, however long ago its last byte came.
+            if (file.LastWriteTimeUtc >= notWrittenSince.UtcDateTime || !_receiving.TryAdd(file.FullName, true))
+            {
+                continue;
+            }
+
+            try
+            {
+                file.Delete();
+            }
+            finally
+            {
+                _receiving.TryRemove(file.FullName, out _);
+            }
+        }
+
+        return Task.CompletedTask;
     }
 
     public Task<string> CommitAsync(
@@ -200,6 +269,54 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         return name;
     }
 
+    private static async Task<StagedContent> ReceiveAsync(
+        string path, Stream content, long offset, long expectedLength, CancellationToken cancellationToken)
+    {
+        await using var file = new FileStream(path, new FileStreamOptions
+        {
+            Mode = offset == 0 ? FileMode.Create : FileMode.Open,
+            Access = FileAccess.ReadWrite,
+            Options = FileOptions.Asynchronous,
+            BufferSize = 0,
+        });
+
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
+        try
+        {
+            // Reading what is there already also leaves the file at its end.
+            long length = 0;
+            int read;
+            while (length < offset && (read = await file.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                length += read;
+                hash.AppendData(buffer, 0, read);
+            }
+
+            while (length <= expectedLength && (read = await content.ReadAsync(buffer, cancellationToken)) > 0)
+            {
+                length += read;
+                hash.AppendData(buffer, 0, read);
+
+                // Not cancellable: what has arrived is kept for the next attempt.
+                await WriteAsync(file, buffer.AsMemory(0, read), CancellationToken.None);
+            }
+
+            Flush(file);
+            return new StagedContent(length, hash.GetHashAndReset());
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(buffer);
+        }
+    }
+
+    private static long ReceivedLength(string path)
+    {
+        var file = new FileInfo(path);
+        return file.Exists ? file.Length : 0;
+    }
+
     // Only writes are translated. An error reading the client's stream must not look like a full disk.
     private static async Task WriteAsync(
         FileStream file, ReadOnlyMemory<byte> data, CancellationToken cancellationToken)
@@ -228,6 +345,9 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
     }
 
     private string StagedPath(Guid storageKey) => Path.Combine(_root, "incoming", FileName(storageKey));
+
+    private string IncomingPath(long userId, Guid publicId) =>
+        Path.Combine(_root, "incoming", string.Create(CultureInfo.InvariantCulture, $"{userId}-{publicId:N}"));
 
     private string PermanentPath(Guid storageKey, string? path)
     {

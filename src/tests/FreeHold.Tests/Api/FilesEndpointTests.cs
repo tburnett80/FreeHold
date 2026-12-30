@@ -263,26 +263,112 @@ public sealed class FilesEndpointTests : IDisposable
     }
 
     [TestMethod]
-    public async Task Upload_ConnectionCutOff_LeavesNothingBehind()
+    public async Task Upload_ConnectionCutOff_IsContinuedFromWhatArrived()
     {
         _server.UseKestrel(0);
         _server.StartServer();
         var address = _server.ClientOptions.BaseAddress;
+        var id = Guid.NewGuid();
+        var bytes = RandomNumberGenerator.GetBytes(400_000);
         using (var connection = new TcpClient())
         {
             await connection.ConnectAsync(address.Host, address.Port, TestContext.CancellationToken);
-            var head = $"PUT /api/v1/files/{Guid.NewGuid()} HTTP/1.1\r\n"
+            var head = $"PUT /api/v1/files/{id} HTTP/1.1\r\n"
                 + $"Host: {address.Authority}\r\n"
                 + $"Authorization: Bearer {TestServer.CreateToken()}\r\n"
                 + "Content-Disposition: attachment; filename=a\r\n"
-                + $"Content-Digest: {ContentDigest.Format(new byte[32])}\r\n"
-                + "Content-Length: 400000\r\n\r\npartial";
+                + $"Content-Digest: {ContentDigest.Format(SHA256.HashData(bytes))}\r\n"
+                + $"Content-Length: {bytes.Length}\r\n\r\n";
             await connection.GetStream().WriteAsync(Encoding.ASCII.GetBytes(head), TestContext.CancellationToken);
-            await WaitUntilAsync(() => StoredFiles().Length == 1);
+            await connection.GetStream().WriteAsync(bytes.AsMemory(0, 150_000), TestContext.CancellationToken);
+            await WaitUntilAsync(() => StoredFiles().Sum(f => new FileInfo(f).Length) == 150_000);
         }
 
-        await WaitUntilAsync(() => StoredFiles().Length == 0);
-        Assert.IsEmpty(_files);
+        using var client = Client();
+        Assert.AreEqual(150_000, await OffsetAsync(client, id));
+        var status = HttpStatusCode.Conflict;
+        // Until the server notices that the first request is gone, it still has the upload.
+        await WaitUntilAsync(async () =>
+        {
+            using var response = await ContinueAsync(client, id, bytes, 150_000);
+            status = response.StatusCode;
+            return status != HttpStatusCode.Conflict;
+        });
+
+        Assert.AreEqual(HttpStatusCode.Created, status);
+        Assert.AreSequenceEqual(
+            bytes, await client.GetByteArrayAsync($"/api/v1/files/{id}", TestContext.CancellationToken));
+        Assert.AreEqual(bytes.Length, await OffsetAsync(client, id));
+        Assert.HasCount(1, StoredFiles());
+    }
+
+    [TestMethod]
+    public async Task Upload_EverythingAlreadyStored_AcceptsAnEmptyRest()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+        using var upload = await UploadAsync(client, id, [1, 2, 3]);
+
+        using var response = await ContinueAsync(client, id, [1, 2, 3], 3);
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task Upload_OffsetWithNothingReceived_SaysToStartAtZero()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+
+        using var response = await ContinueAsync(client, id, [1, 2, 3], 2);
+
+        var problem = await AssertRefusedAsync(response, HttpStatusCode.Conflict, "offset_mismatch");
+        Assert.AreEqual(0, problem.GetProperty("offsetBytes").GetInt64());
+        Assert.AreEqual("0", response.Headers.GetValues("Upload-Offset").Single());
+        Assert.AreEqual(0, await OffsetAsync(client, id));
+    }
+
+    [TestMethod]
+    [DataRow("-1")]
+    [DataRow("9223372036854775807")]
+    [DataRow("one")]
+    public async Task Upload_InvalidOffset_IsRefused(string offset)
+    {
+        using var client = Client();
+        using var request = UploadRequest(Guid.NewGuid(), [1], null, "attachment; filename=a", null);
+        request.Headers.TryAddWithoutValidation("Upload-Offset", offset);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [TestMethod]
+    public async Task GetUploadOffset_WithoutAToken_IsRefused()
+    {
+        using var client = _server.CreateClient(null);
+        using var request = new HttpRequestMessage(HttpMethod.Head, $"/api/v1/files/{Guid.NewGuid()}/upload");
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.Unauthorized, response.StatusCode);
+    }
+
+    /// <summary>Sends what comes after an offset, described by the headers of the whole file.</summary>
+    private async Task<HttpResponseMessage> ContinueAsync(HttpClient client, Guid id, byte[] whole, int offset)
+    {
+        using var request = UploadRequest(
+            id, whole[offset..], ContentDigest.Format(SHA256.HashData(whole)), "attachment; filename=a", null);
+        request.Headers.Add("Upload-Offset", offset.ToString(CultureInfo.InvariantCulture));
+        return await client.SendAsync(request, TestContext.CancellationToken);
+    }
+
+    private async Task<long> OffsetAsync(HttpClient client, Guid id)
+    {
+        using var request = new HttpRequestMessage(HttpMethod.Head, $"/api/v1/files/{id}/upload");
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+        Assert.AreEqual(HttpStatusCode.NoContent, response.StatusCode);
+        return long.Parse(response.Headers.GetValues("Upload-Offset").Single(), CultureInfo.InvariantCulture);
     }
 
     [TestMethod]
@@ -491,11 +577,13 @@ public sealed class FilesEndpointTests : IDisposable
     private string[] StoredFiles() =>
         Directory.GetFiles(_server.StorageRoot, "*", SearchOption.AllDirectories);
 
-    private async Task WaitUntilAsync(Func<bool> condition)
+    private Task WaitUntilAsync(Func<bool> condition) => WaitUntilAsync(() => Task.FromResult(condition()));
+
+    private async Task WaitUntilAsync(Func<Task<bool>> condition)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.CancellationToken);
         timeout.CancelAfter(TimeSpan.FromSeconds(20));
-        while (!condition())
+        while (!await condition())
         {
             await Task.Delay(20, timeout.Token);
         }

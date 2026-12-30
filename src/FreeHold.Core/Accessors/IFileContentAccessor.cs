@@ -1,16 +1,37 @@
 namespace FreeHold.Core.Accessors;
 
 /// <summary>
-/// Stores file content. It is received under a server-generated key, then moved into the library under its name.
+/// Stores file content. It is received as an upload that can be continued after an interruption, then moved into the
+/// library under its name.
 /// </summary>
 public interface IFileContentAccessor
 {
     /// <summary>
-    /// Writes content where it cannot be read yet, and stops once it exceeds the expected length.
+    /// Adds content to one user's upload of one file, where it cannot be read yet, and stops once the whole exceeds
+    /// the expected length. A complete upload is staged under the storage key. An incomplete one, also one whose
+    /// content failed to arrive, is kept to be continued. While another call is receiving the same upload, one that
+    /// starts from zero is received apart from it and cannot be continued.
     /// </summary>
+    /// <param name="offset">How much of the file was already received. Zero starts again.</param>
+    /// <param name="expectedLength">The length of the whole file.</param>
+    /// <returns>The length and checksum of everything received, this time and before.</returns>
     /// <exception cref="StorageFullException">There is no room for the content.</exception>
+    /// <exception cref="UploadInProgressException">Another call is receiving the upload to be continued.</exception>
+    /// <exception cref="OffsetMismatchException">The offset is not what has been received.</exception>
     Task<StagedContent> StageAsync(
-        Guid storageKey, Stream content, long expectedLength, CancellationToken cancellationToken = default);
+        long userId,
+        Guid publicId,
+        Guid storageKey,
+        Stream content,
+        long offset,
+        long expectedLength,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>How much of an incomplete upload has been received. Zero when there is none.</summary>
+    Task<long> GetReceivedLengthAsync(long userId, Guid publicId, CancellationToken cancellationToken = default);
+
+    /// <summary>Removes uploads, incomplete or staged, that nothing has been added to since a time.</summary>
+    Task DeleteAbandonedAsync(DateTimeOffset notWrittenSince, CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Makes staged content permanent in a folder of the library, and returns its path there. A file already using
