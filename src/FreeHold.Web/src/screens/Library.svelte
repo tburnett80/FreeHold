@@ -8,6 +8,7 @@
   import type { Account, LibraryFile, Listing } from '../models.ts';
   import type { App, Managers } from '../setup.ts';
   import Dialog, { type Question } from './Dialog.svelte';
+  import FolderIcon from './FolderIcon.svelte';
   import { folderLink, folderName, many } from './format.ts';
   import Thumbnail from './Thumbnail.svelte';
   import Viewer from './Viewer.svelte';
@@ -406,13 +407,16 @@
     {#each listing.folders as name (name)}
       <li class={['folder', { target: target === name }]} draggable={!busy} {@attach receives(name)}
         ondragstart={(event) => lift(event, { folder: name })} ondragend={release}>
-        <a href={folderLink(name)} draggable="false"><span aria-hidden="true">📁</span> {folderName(name)}</a>
+        <a href={folderLink(name)} title={folderName(name)} draggable="false">
+          <FolderIcon />
+          <span class="name">{folderName(name)}</span>
+        </a>
         <button disabled={busy} aria-label="Rename, move or delete {folderName(name)}" onclick={() => folderActions(name)}>⋯</button>
       </li>
     {/each}
     {#if !folder}
-      <li><a href="#contacts"><span aria-hidden="true">📁</span> Contacts</a></li>
-      <li><a href="#events"><span aria-hidden="true">📁</span> Calendar</a></li>
+      <li><a href="#contacts"><FolderIcon /><span class="name">Contacts</span></a></li>
+      <li><a href="#events"><FolderIcon /><span class="name">Calendar</span></a></li>
     {/if}
   </ul>
 {/if}
@@ -471,14 +475,15 @@
   .path { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.5rem; font-size: 1.15rem; }
   .path a { color: var(--muted); text-decoration: none; }
   .path a[aria-current] { color: var(--text); font-weight: 600; }
-  .folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 0.5rem; list-style: none; margin: 0 0 0.75rem; padding: 0; }
-  .folders li { aspect-ratio: auto; }
-  .folders a { display: block; padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+  /* Every folder has a tile of the same size, whatever its name. */
+  .folders { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; margin: 0 0 0.75rem; padding: 0; }
+  .folders li { width: 8rem; height: 7rem; aspect-ratio: auto; }
+  .folders a { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.35rem; height: 100%; padding: 0.5rem; border: 1px solid transparent; border-radius: 8px; color: inherit; text-decoration: none; }
+  .folders a:hover { background: var(--panel); border-color: var(--line); }
+  .name { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .folders button { position: absolute; top: 0.25rem; right: 0.25rem; padding: 0 0.4rem; }
   .path a.target, li.target > a { outline: 2px dashed var(--accent); outline-offset: 2px; border-radius: 4px; color: var(--text); }
   .end { height: 1px; }
-  .folder { display: flex; gap: 0.25rem; }
-  .folder a { flex: 1; min-width: 0; }
-  .folder button { border-radius: 8px; }
   .hidden { position: absolute; width: 1px; height: 1px; opacity: 0; }
   label.button { position: relative; cursor: pointer; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0.3rem 0.7rem; }
   label.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
