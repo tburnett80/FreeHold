@@ -15,6 +15,10 @@ public sealed record SkippedItems(IReadOnlyList<SkippedItem> Skipped);
 /// <param name="DeletedRetentionDays">How long to keep deleted items. Null for the server's setting.</param>
 public sealed record AccountSettingsBody([Range(1, 3650)] int? DeletedRetentionDays);
 
+/// <param name="Folders">True from an app that re-locks stored folders. Without it, a key replacement that would
+/// lose their names is refused.</param>
+public sealed record ReplaceKeyBody(string PublicKey, bool Folders = false);
+
 /// <summary>A user's own account. Open to people still waiting for approval, so that an app can say so.</summary>
 [ApiController]
 [Route("api/v1/account")]
@@ -77,10 +81,10 @@ public sealed class AccountController(IAccessManager access, IEncryptionManager 
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> ReplaceKeyAsync(
-        PublicKeyBody body, CancellationToken cancellationToken = default) =>
+        ReplaceKeyBody body, CancellationToken cancellationToken = default) =>
         encryption.IsKey(body.PublicKey)
             ? Answer(await encryption.StartReplacementAsync(
-                User.GetUserIdentity(), body.PublicKey, cancellationToken))
+                User.GetUserIdentity(), body.PublicKey, body.Folders, cancellationToken))
             : RefuseKey();
 
     /// <summary>Gives up a replacement, and goes back to the old key.</summary>
@@ -123,6 +127,7 @@ public sealed class AccountController(IAccessManager access, IEncryptionManager 
             .. (body.Records ?? []).Select(r => r.Code),
             .. (body.Records ?? []).Where(r => r.DeleteCode is not null).Select(r => r.DeleteCode),
             .. (body.Replaced ?? []).Select(v => v.Code),
+            .. (body.Folders ?? []).Select(f => f.Sha256),
         ];
         if (!codes.All(Hex.Is32Bytes))
         {
@@ -199,6 +204,11 @@ public sealed class AccountController(IAccessManager access, IEncryptionManager 
                     StatusCodes.Status409Conflict,
                     "replacement_in_progress",
                     "A key replacement is under way.");
+            case EncryptionOutcome.AppUpdateNeeded:
+                return Refuse(
+                    StatusCodes.Status409Conflict,
+                    "app_update_needed",
+                    "Update the app before changing the key: this one would lose the names of your folders.");
             case EncryptionOutcome.NotOn:
                 return Refuse(
                     StatusCodes.Status409Conflict, "encryption_not_on", "Encryption is not fully on.");

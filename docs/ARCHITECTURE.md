@@ -100,6 +100,7 @@ An upload runs in this order, so a listed file always has its content:
 2. It sends the usual `PUT` with that `Upload-Offset` and only the bytes after it. The other headers describe the whole file.
 3. The server checks the size and checksum of the whole file, as above.
 
+- A client that cannot stream a request body, such as a browser, sends a large file in pieces: each `PUT` has `Upload-Length`, the size of the whole file, and the bytes from `Upload-Offset`. The server answers 204 with the new `Upload-Offset` until the last piece. A piece that goes past the length is refused with 400 `invalid_offset`.
 - Without the header, or with 0, an upload starts again.
 - A wrong offset is refused with 409 `offset_mismatch`, which gives the right one.
 - A lost connection often stays open on the server. So a request that continues from where the upload now stands takes it over: the older one is stopped, and the newer one waits for it to let go before writing. At another offset it is refused with 409 `upload_in_progress`.
@@ -126,7 +127,8 @@ Unencrypted files are kept as `library/<user's internal id>/<year>/<month>/<name
 | Call | Effect |
 |---|---|
 | `PUT /api/v1/files/{id}` with `FreeHold-Folder` | keeps the file in that folder, such as `Family/Scans`, creating it if needed |
-| `GET /api/v1/files/folders` | lists every folder that holds a file, and those above them |
+| `GET /api/v1/files/folders` | lists every folder that holds a file or was created, and those above them |
+| `GET /api/v1/files?folder=/` | lists the files at the top of the library, the user's own folder |
 | `GET /api/v1/files?folder=Family/Scans` | lists the files directly in one folder, spelled as the folder list gives it. Paged with `after` like the whole list |
 
 - The header is percent-encoded UTF-8, relative to the user's own folder. A continued upload sends it again.
@@ -134,8 +136,23 @@ Unencrypted files are kept as `library/<user's internal id>/<year>/<month>/<name
 - A folder that differs from an existing one only in case or Unicode form is that one. New names are stored composed (NFC).
 - 409 `folder_unavailable` when a file has the name of a part, or a part is a link. A link at the user's own folder, set up by the server's owner, is allowed.
 - `2026/12` or `Undated` may be chosen: a folder is one folder, however its files got there. In a year's folder, a file named like a month gets `_` in front, so the month's folder can still be made.
-- A file already stored under the id stays where it is, whatever folder a repeat names. Files and folders are not moved or renamed.
-- Folders are listed from the database, so one whose files are all in the bin or erased is not shown.
+- `/` is the top of the library. There, a file named like a year or `Undated` gets `_` in front.
+- A file already stored under the id stays where it is, whatever folder a repeat names.
+- Folders with files are listed from the database, so one whose files are all in the bin or erased is only shown when it was also created.
+- The server refuses no duplicate name. A client that offers to replace a file uploads the new one and deletes the old.
+
+### Renaming, moving and empty folders
+
+| Call | Effect |
+|---|---|
+| `PUT /api/v1/files/{id}/details` | renames or moves one file: `{name?, folder?}`, or `{key, info}` for an encrypted one |
+| `GET /api/v1/folders` | lists the folders the user created |
+| `PUT /api/v1/folders/{id}` | creates, renames or moves one: `{path}`, or `{key, info}` |
+| `DELETE /api/v1/folders/{id}` | removes it, never a file |
+
+- Moving gives the content a second name (a hard link, or a copy where there is none), points the row at it, then removes the old one. It counts as a change in `files/changes`.
+- There is no call that moves a folder: the client moves its files one by one, then changes the stored folder.
+- Created folders are kept as `folders/<user id>/<id>.json` (`ENCRYPTION_API.md` says how for an encrypted account).
 
 ## Thumbnails
 
@@ -163,6 +180,7 @@ A client may give each stored file one thumbnail, which it makes itself. The ser
 | `GET /api/v1/admin/users` | everyone, with what they use. Never files or their names |
 | `POST /api/v1/admin/users/{id}/approve`, `decline`, `remove` | approving also undoes the other two |
 | `PUT /api/v1/admin/limits`, `users/{id}/limits` | `{storageLimitBytes, fileLimitBytes}`: null for the default, -1 for none |
+| `GET /api/v1/admin/sign-in` | the provider and the client the Admin page signs in as (`Admin__ClientId`). No token needed |
 
 - Calls for files and records are refused with 403 `approval_pending`, `access_declined` or `access_removed`. This is checked on every request.
 - A limit of a user's own comes first, then the one an admin set for everyone, then the server's settings.
@@ -176,16 +194,24 @@ It shows one folder at a time, at `#library/<folder>`. On an account that is not
 
 | Call | Effect |
 |---|---|
-| `GET /api/v1/web/sign-in` | the provider and the client the web app signs in as (`Web__ClientId`, else the admin page's). No token needed |
+| `GET /api/v1/web/sign-in` | the provider and the client the web app signs in as (`Web__ClientId`, else `Admin__ClientId`). No token needed |
 | `GET /api/v1/files/{id}` with `Range` | 206 with that part, without `Content-Digest`. For playing video and reading headers |
 
+- Admins have an Admin page at `#admin`; `account` says who is one, and the server checks every admin call. It needs no key, so on an encrypted account an admin reaches it without giving one.
+- Signing in from `#admin` uses the Admin client with the return address `/admin/`, as providers set up for the earlier separate admin page allow. The server redirects `/admin/` to `/app/#admin`, keeping the query.
 - `engines/` reads `age`, works out the same codes as the iPhone app, and sorts them into folders and names them. `accessors/` sign in, call the server, hold the key, and save or play output. `managers/` tie them together.
+- Uploading sends one file at a time, in pieces, and goes on from where a broken connection left it. On an encrypted account `engines/seal.ts` seals each piece in the page as the iPhone app would, byte for byte, so the whole file is never held.
+- Renaming or moving a folder is done file by file. Folders that hold no files are stored through `/api/v1/folders`; their names are sealed on an encrypted account.
+- A contact is replaced by uploading its changed file, which is checked to be one the iPhone app can read.
 - Over plain HTTP a browser offers no cryptography of its own, so `engines/plainHttp.ts` makes the `age` library use its own. Use nothing that needs a secure page without a fallback.
 - The key stays in memory. It is written to the tab's session storage only while the page unloads, and taken back only for a reload.
 - Where the page is secure (HTTPS or localhost), a service worker (`public/sw.js`) streams decrypted content to disk or a player as the page decrypts it. The worker holds no key or token. Elsewhere the whole file is gathered first.
 - A whole download is checked against the stored checksum and, on an encrypted account, the content tag. The last piece is held back until then.
 - Several files download as one zip, built in the browser.
 - HEIC pictures that the browser cannot read are decoded by `libheif` in a worker of its own. It ships unmodified in `vendor/libheif/` with its licence.
+- Text, code, PDF and audio open with the browser's own tools. Anything that could run script, such as HTML or SVG, is only shown as text, and a PDF's address is always typed as a PDF. A PDF opens in a tab of its own, so the content policy needs no frames.
+- Settings links to the notices (`/app/licenses.txt`, written by the build) and to the source of the running version. The build fails for a shipped web package with no notice, and a test for a server package that `src/THIRD-PARTY-NOTICES.txt` does not name.
+- A PDF's small picture is its first page, drawn by PDF.js, which is loaded only when a PDF is met. It is made on upload, or the first time a PDF without one is opened. The policy allows no WebAssembly there, so its decoders run as plain script from `vendor/pdfjs/`.
 
 ## Encryption
 

@@ -45,6 +45,14 @@ export function group(files: LibraryFile[]): Item[] {
     .sort((a, b) => taken(b) - taken(a) || (a.id < b.id ? 1 : -1));
 }
 
+/** The ids of everything "Replace" takes away: the whole item of each matched file, so both files of a Live Photo. */
+export function wholeItems(matched: LibraryFile[], files: LibraryFile[]): string[] {
+  const ids = new Set(matched.map((file) => file.id));
+  return group(files)
+    .filter((item) => item.files.some((file) => ids.has(file.id)))
+    .flatMap((item) => item.files.map((file) => file.id));
+}
+
 /** The file whose picture stands for the item: the newest edit of its first file, or that file. */
 export function shown(item: Item): LibraryFile {
   const main = item.files[0];

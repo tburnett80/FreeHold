@@ -8,6 +8,7 @@ import type { LibraryFile, RecordKind, ServerFile, ServerRecord, StoredThumbnail
 import { decryptBytes, payloadOf } from './age.ts';
 import { concat, fromBase64, fromHex, int64, text, toHex, utf8 } from './bytes.ts';
 import type { Identity } from './keyFile.ts';
+import { sealBytes, type Secrets } from './seal.ts';
 
 interface Details {
   name: string;
@@ -19,9 +20,20 @@ interface Details {
   editOf?: string | null;
 }
 
-export function derive(identity: Identity, purpose: string): Uint8Array {
+export function derive(
+  identity: Identity, purpose: string, salt: Uint8Array = new Uint8Array(0), length = 32,
+): Uint8Array {
   const secret = bech32.decodeToBytes(identity.secret).bytes;
-  return hkdf(sha256, secret, new Uint8Array(0), utf8(`freehold/v1/${purpose}`), 32);
+  return hkdf(sha256, secret, salt, utf8(`freehold/v1/${purpose}`), length);
+}
+
+/** The values a file with this checksum is encrypted with, as the iPhone app works them out. */
+export function fileSecrets(identity: Identity, checksum: Uint8Array): Secrets {
+  return {
+    fileKey: derive(identity, 'file-key', checksum, 16),
+    ephemeralKey: derive(identity, 'ephemeral-key', checksum),
+    nonce: derive(identity, 'payload-nonce', checksum, 16),
+  };
 }
 
 function code(identity: Identity, purpose: string, signed: Uint8Array): string {
@@ -83,7 +95,8 @@ export class Vault {
       sha256: toHex(fromBase64(file.sha256)),
       takenAt: file.takenAt,
       month,
-      folder: file.folder ?? (month ? month.replace('-', '/') : 'Undated'),
+      // "/" is the top of the library.
+      folder: file.folder === '/' ? '' : file.folder ?? (month ? month.replace('-', '/') : 'Undated'),
       groupId: file.groupId,
       editOf: file.editOf,
       uploadedAt: file.uploadedAt,
@@ -147,6 +160,16 @@ export class Vault {
     if (!record.deletedAt) return false;
     if (!this.identity) return true;
     return record.deleteCode === deleteCode(this.identity, kind, record.id, record.editedAt);
+  }
+
+  /** "details" as an encrypted file's or folder's details. */
+  async sealDetails(details: object): Promise<Uint8Array<ArrayBuffer>> {
+    const identity = this.holder(null);
+    return sealBytes(utf8(JSON.stringify(details)), identity.publicKey);
+  }
+
+  async openDetails<T>(info: string, key: string | null): Promise<T> {
+    return JSON.parse(text(await decryptBytes(fromBase64(info), this.holder(key).secret))) as T;
   }
 
   /** The key that opens what is marked with "publicKey". */

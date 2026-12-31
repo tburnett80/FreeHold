@@ -32,6 +32,19 @@
     }
   }
 
+  async function replace(entry: EntrySummary, input: HTMLInputElement): Promise<void> {
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || !confirm(`Replace "${entry.name}" with what is in ${file.name}?\n\nThe old version is kept in Recently deleted on your phone.`)) return;
+    try {
+      await records.replaceContact(entry, new Uint8Array(await file.arrayBuffer()));
+      openedId = '';
+      await load();
+    } catch (error) {
+      report(error);
+    }
+  }
+
   async function open(entry: EntrySummary): Promise<void> {
     if (openedId === entry.id) {
       openedId = '';
@@ -84,6 +97,16 @@
           {:else}
             {#if photo(opened.entry)}<img src={photo(opened.entry)} alt="" width="96">{/if}
             {@render list(fields(opened.entry))}
+            {#if kind === 'contacts'}
+              {const json = $derived(opened.json)}
+              <div class="row actions">
+                <button onclick={() => records.download(entry, json).catch(report)}>Download</button>
+                <label>
+                  Replace with a changed file
+                  <input type="file" accept=".json,application/json" onchange={(event) => replace(entry, event.currentTarget)}>
+                </label>
+              </div>
+            {/if}
             <details>
               <summary>{label('file')} (JSON)</summary>
               <pre>{opened.json}</pre>
@@ -111,4 +134,5 @@
   img { border-radius: 50%; margin-bottom: 0.5rem; }
   pre { overflow-x: auto; font-size: 0.8rem; }
   details { margin-top: 0.75rem; }
+  .actions { margin-top: 0.75rem; }
 </style>

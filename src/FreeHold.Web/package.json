@@ -2,19 +2,21 @@
   "name": "freehold-web",
   "private": true,
   "type": "module",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "scripts": {
-    "build": "vite build && node scripts/licenses.js",
+    "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "test": "vitest run --coverage"
   },
   "dependencies": {
     "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.0",
     "@noble/hashes": "^2.5.1",
     "@scure/base": "^2.5.1",
     "age-encryption": "^0.4.0",
     "client-zip": "^2.6.0",
-    "libheif-js": "^1.23.7"
+    "libheif-js": "^1.23.7",
+    "pdfjs-dist": "^6.5.438"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.4.0",

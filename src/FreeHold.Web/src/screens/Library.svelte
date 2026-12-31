@@ -1,14 +1,18 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
   import { SvelteSet } from 'svelte/reactivity';
+  import { dropped, picked, type Chosen } from '../accessors/chosen.ts';
   import { group, isVideo, shown, type Item } from '../engines/library.ts';
+  import { canReceive, folderNameProblem, isWithin, join, lastPart, nameProblem, parentOf } from '../engines/naming.ts';
+  import type { Relocation } from '../managers/library.ts';
   import type { Account, LibraryFile, Listing } from '../models.ts';
   import type { App, Managers } from '../setup.ts';
+  import Dialog, { type Question } from './Dialog.svelte';
   import { folderLink, folderName, many } from './format.ts';
   import Thumbnail from './Thumbnail.svelte';
   import Viewer from './Viewer.svelte';
 
-  let { app, managers, folder, account, bin, busy, run, report }: {
+  let { app, managers, folder, account, bin, busy, run, report, upload }: {
     app: App;
     managers: Managers;
     folder: string;
@@ -17,6 +21,7 @@
     busy: boolean;
     run: (doing: string, action: () => Promise<void>) => Promise<void>;
     report: (error: unknown) => void;
+    upload: (chosen: Chosen) => void;
   } = $props();
 
   /** Tiles drawn at first, and added each time the end comes near. */
@@ -27,7 +32,11 @@
   let open = $state<string | null>(null);
   let drawn = $state(BATCH);
   let gone = false;
+  let question = $state.raw<Question | null>(null);
+  let dragging = $state(false);
   const selection = new SvelteSet<string>();
+  // Files that have been given a small picture since they were drawn.
+  const previews = new SvelteSet<string>();
 
   const items = $derived(group(listing.files));
   const selected = $derived(items.filter((item) => selection.has(item.id)));
@@ -86,6 +95,214 @@
     for (const item of items) selection.add(item.id);
   }
 
+  /** Puts a question, and answers with the button pressed, or null, and what was picked. */
+  function ask(asked: Omit<Question, 'answer'>): Promise<{ button: string | null; picked: string }> {
+    return new Promise((resolve) => {
+      question = {
+        ...asked,
+        answer: (button, picked) => {
+          question = null;
+          resolve({ button, picked });
+        },
+      };
+    });
+  }
+
+  function choose(input: HTMLInputElement): void {
+    const chosen = picked(input.files ?? []);
+    input.value = '';
+    if (chosen.files.length) upload(chosen);
+  }
+
+  /** Marks a drag that began on this page. A dragged picture also says it holds files, so uploading must pass it by. */
+  const MOVING = 'application/x-freehold';
+  /** What is being dragged to another folder. */
+  let held: { items: Item[] } | { folder: string } | null = null;
+  /** The folder it is over, which would receive it. */
+  let target = $state<string | null>(null);
+
+  const fromComputer = (event: DragEvent): boolean =>
+    !!event.dataTransfer?.types.includes('Files') && !event.dataTransfer.types.includes(MOVING);
+
+  function lift(event: DragEvent, what: NonNullable<typeof held>): void {
+    held = what;
+    event.dataTransfer!.effectAllowed = 'move';
+    event.dataTransfer!.setData(MOVING, '1');
+  }
+
+  function release(): void {
+    held = null;
+    target = null;
+  }
+
+  const accepts = (to: string): boolean =>
+    !!held && !busy && canReceive(to, 'folder' in held ? held.folder : null, folder);
+
+  /** Makes an element a place to drop onto, for the folder "to". */
+  const receives = (to: string) => (node: HTMLElement) => {
+    const hover = (event: DragEvent) => {
+      if (!accepts(to)) return;
+      event.preventDefault();
+      target = to;
+    };
+    const leave = (event: DragEvent) => {
+      if (target === to && !node.contains(event.relatedTarget as Node | null)) target = null;
+    };
+    const take = async (event: DragEvent) => {
+      if (!accepts(to)) return;
+      event.preventDefault();
+      const what = held!;
+      release();
+      if ('folder' in what) await moving(what.folder, join(to, lastPart(what.folder)));
+      else await moveFiles(what.items, to);
+    };
+    node.addEventListener('dragenter', hover);
+    node.addEventListener('dragover', hover);
+    node.addEventListener('dragleave', leave);
+    node.addEventListener('drop', take);
+    return () => {
+      node.removeEventListener('dragenter', hover);
+      node.removeEventListener('dragover', hover);
+      node.removeEventListener('dragleave', leave);
+      node.removeEventListener('drop', take);
+    };
+  };
+
+  async function drop(event: DragEvent): Promise<void> {
+    if (bin || !fromComputer(event)) return;
+    event.preventDefault();
+    dragging = false;
+    try {
+      const chosen = await dropped(event.dataTransfer!);
+      if (chosen.files.length) upload(chosen);
+      else if (chosen.emptyFolders.length) {
+        await change('Creating folders…', async () => {
+          await managers.library.makeFolders(chosen.emptyFolders.map((each) => join(folder, each)));
+        });
+      }
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  function over(event: DragEvent): void {
+    if (bin || !fromComputer(event)) return;
+    event.preventDefault();
+    dragging = true;
+  }
+
+  async function newFolder(): Promise<void> {
+    const name = prompt('Name of the new folder');
+    if (name === null) return;
+    const problem = folderNameProblem(name);
+    if (problem) return report(new Error(problem));
+    if (listing.folders.some((path) => lastPart(path).toLowerCase() === name.toLowerCase())) {
+      return report(new Error('A folder with that name is already there.'));
+    }
+    await change('Creating the folder…', () => managers.library.createFolder(join(folder, name)));
+  }
+
+  /** Asks what to do about names that are taken, then renames or moves. */
+  async function relocate(doing: string, changes: Relocation[]): Promise<void> {
+    await change(doing, async () => {
+      let taken: 'replace' | 'both' = 'both';
+      const clashes = await managers.library.clashes(changes);
+      if (clashes) {
+        const { button } = await ask({
+          title: 'Name already used',
+          message: `${many(clashes, 'name')} already used there.`,
+          buttons: [{ value: 'replace', label: 'Replace' }, { value: 'both', label: 'Keep both', kind: 'primary' }],
+        });
+        if (!button) return;
+        taken = button as 'replace' | 'both';
+      }
+      selection.clear();
+      await managers.library.relocate(changes, taken);
+    });
+  }
+
+  async function rename(item: Item): Promise<void> {
+    const main = item.files[0];
+    const name = prompt('New name', main.name);
+    if (name === null || name === main.name) return;
+    const problem = nameProblem(name);
+    if (problem) return report(new Error(problem));
+    // A Live Photo's video, and others that share the name, go along.
+    const stem = (of: string) => of.slice(0, of.lastIndexOf('.') > 0 ? of.lastIndexOf('.') : of.length);
+    const changes = item.files
+      .filter((file) => file === main || stem(file.name) === stem(main.name))
+      .map((file) => ({
+        file, folder: file.folder, name: file === main ? name : stem(name) + file.name.slice(stem(file.name).length),
+      }));
+    await relocate('Renaming…', changes);
+  }
+
+  async function pickFolder(title: string, except: string | null, start: string): Promise<string | null> {
+    const folders = (await managers.library.folders()).filter((path) => except === null || !isWithin(path, except));
+    const { button, picked } = await ask({
+      title,
+      pick: {
+        label: 'To', value: start,
+        options: [{ value: '', label: 'Library' }, ...folders.map((path) => ({ value: path, label: path }))],
+      },
+      buttons: [{ value: 'move', label: 'Move', kind: 'primary' }],
+    });
+    return button ? picked : null;
+  }
+
+  async function move(what: Item[]): Promise<void> {
+    try {
+      const to = await pickFolder(`Move ${many(what.length, 'item')}`, null, folder);
+      if (to === null) return;
+      await moveFiles(what, to);
+    } catch (error) {
+      report(error);
+    }
+  }
+
+  const moveFiles = (what: Item[], to: string) => relocate('Moving…',
+    what.flatMap((item) => item.files).map((file) => ({ file, name: file.name, folder: to })));
+
+  const moving = (from: string, to: string) =>
+    change('Moving…', () => managers.library.moveFolder(from, to, (left) => {
+      // Shown while a large folder goes over file by file.
+      remaining = left;
+    }));
+
+  let remaining = $state(0);
+
+  async function folderActions(path: string): Promise<void> {
+    const { button } = await ask({
+      title: folderName(path),
+      buttons: [
+        { value: 'rename', label: 'Rename' },
+        { value: 'move', label: 'Move' },
+        { value: 'delete', label: 'Delete', kind: 'danger' },
+      ],
+    });
+    try {
+      if (button === 'rename') {
+        const name = prompt('New name', lastPart(path));
+        if (name === null || name === lastPart(path)) return;
+        const problem = folderNameProblem(name);
+        if (problem) return report(new Error(problem));
+        await moving(path, join(parentOf(path), name));
+      } else if (button === 'move') {
+        const to = await pickFolder(`Move "${lastPart(path)}"`, path, parentOf(path));
+        if (to !== null && to !== parentOf(path)) await moving(path, join(to, lastPart(path)));
+      } else if (button === 'delete') {
+        const files = await managers.library.filesUnder(path);
+        const message = files.length
+          ? `It has ${many(files.length, 'file')} in it. They go to Recently deleted, where you can recover them for ${account.deletedRetentionDays} days.`
+          : 'It is empty.';
+        if (!confirm(`Delete the folder "${lastPart(path)}"?\n\n${message}`)) return;
+        await change('Deleting…', () => managers.library.deleteFolder(path));
+      }
+    } catch (error) {
+      report(error);
+    }
+  }
+
   function download(what: LibraryFile[]): Promise<void> {
     return run('Downloading…', () =>
       what.length === 1 ? managers.transfer.save(what[0]) : managers.transfer.saveZip(what, 'FreeHold'));
@@ -118,12 +335,22 @@
   }
 </script>
 
+<svelte:window
+  ondragover={over}
+  ondragleave={(event) => { if (!event.relatedTarget) dragging = false; }}
+  ondrop={drop}
+/>
+
+{#if question}<Dialog {question} />{/if}
+
 {#if !bin}
   <nav class="path" aria-label="Folder">
-    <a href={folderLink('')} aria-current={folder ? undefined : 'page'}>Library</a>
+    <a href={folderLink('')} aria-current={folder ? undefined : 'page'} draggable="false"
+      class={{ target: target === '' }} {@attach receives('')}>Library</a>
     {#each path as part (part)}
       <span aria-hidden="true">›</span>
-      <a href={folderLink(part)} aria-current={part === folder ? 'page' : undefined}>{folderName(part)}</a>
+      <a href={folderLink(part)} aria-current={part === folder ? 'page' : undefined} draggable="false"
+        class={{ target: target === part }} {@attach receives(part)}>{folderName(part)}</a>
     {/each}
   </nav>
 {/if}
@@ -139,6 +366,17 @@
     {/if}
   </span>
   <span class="row">
+    {#if !bin}
+      <label class="button primary">
+        Upload files
+        <input class="hidden" type="file" multiple disabled={busy} onchange={(event) => choose(event.currentTarget)}>
+      </label>
+      <label class="button">
+        Upload folder
+        <input class="hidden" type="file" webkitdirectory disabled={busy} onchange={(event) => choose(event.currentTarget)}>
+      </label>
+      <button disabled={busy} onclick={newFolder}>New folder</button>
+    {/if}
     {#if items.length}<button onclick={selectAll}>Select all</button>{/if}
     {#if bin && items.length}<button class="danger" disabled={busy} onclick={empty}>Erase all</button>{/if}
     <button disabled={loading} onclick={load}>Refresh</button>
@@ -155,6 +393,8 @@
       <button class="primary" disabled={busy} onclick={() => download(chosen)}>
         {chosen.length === 1 ? 'Download' : 'Download as zip'}
       </button>
+      {#if selected.length === 1}<button disabled={busy} onclick={() => rename(selected[0])}>Rename</button>{/if}
+      <button disabled={busy} onclick={() => move(selected)}>Move to…</button>
       <button class="danger" disabled={busy} onclick={() => remove(selected)}>Delete</button>
     {/if}
     <button onclick={() => selection.clear()}>Clear</button>
@@ -164,7 +404,11 @@
 {#if !bin && (listing.folders.length || !folder)}
   <ul class="folders">
     {#each listing.folders as name (name)}
-      <li><a href={folderLink(name)}><span aria-hidden="true">📁</span> {folderName(name)}</a></li>
+      <li class={['folder', { target: target === name }]} draggable={!busy} {@attach receives(name)}
+        ondragstart={(event) => lift(event, { folder: name })} ondragend={release}>
+        <a href={folderLink(name)} draggable="false"><span aria-hidden="true">📁</span> {folderName(name)}</a>
+        <button disabled={busy} aria-label="Rename, move or delete {folderName(name)}" onclick={() => folderActions(name)}>⋯</button>
+      </li>
     {/each}
     {#if !folder}
       <li><a href="#contacts"><span aria-hidden="true">📁</span> Contacts</a></li>
@@ -173,15 +417,22 @@
   </ul>
 {/if}
 
+{#if remaining && busy}<p class="muted" role="status">{many(remaining, 'file')} left to move…</p>{/if}
+{#if dragging}<p class="drop" role="status">Drop to upload to {folder ? folderName(folder) : 'Library'}</p>{/if}
+
 {#if !loading && !items.length && !listing.folders.length}
   <p class="muted">{bin ? 'Nothing has been deleted.' : folder ? 'This folder is empty.' : 'No files are backed up yet.'}</p>
 {/if}
 
 <ul class="grid">
   {#each items.slice(0, drawn) as item (item.id)}
-    <li class={{ selected: selection.has(item.id) }}>
+    <!-- Moving has a button too, for those who do not drag. -->
+    <li class={{ selected: selection.has(item.id) }} draggable={!bin && !busy}
+      ondragstart={(event) => lift(event, { items: selection.has(item.id) ? selected : [item] })} ondragend={release}>
       <button class="tile" onclick={() => (open = item.id)} title={item.files[0].name}>
-        <Thumbnail library={managers.library} file={shown(item)} />
+        {#key previews.has(shown(item).id)}
+          <Thumbnail library={managers.library} file={shown(item)} />
+        {/key}
         {#if isVideo(item.files[0])}<span class="badge">▶</span>{/if}
       </button>
       <input type="checkbox" checked={selection.has(item.id)} onchange={() => toggle(item.id)} aria-label="Select {item.files[0].name}">
@@ -206,6 +457,10 @@
       remove={() => remove([item])}
       recover={() => recover([item])}
       erase={() => erase([item])}
+      previewed={(file, picture) => {
+        managers.library.keepThumbnail(file, picture);
+        previews.add(file.id);
+      }}
     />
   {/key}
 {/if}
@@ -219,7 +474,16 @@
   .folders { display: grid; grid-template-columns: repeat(auto-fill, minmax(10rem, 1fr)); gap: 0.5rem; list-style: none; margin: 0 0 0.75rem; padding: 0; }
   .folders li { aspect-ratio: auto; }
   .folders a { display: block; padding: 0.75rem; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: inherit; text-decoration: none; overflow-wrap: anywhere; }
+  .path a.target, li.target > a { outline: 2px dashed var(--accent); outline-offset: 2px; border-radius: 4px; color: var(--text); }
   .end { height: 1px; }
+  .folder { display: flex; gap: 0.25rem; }
+  .folder a { flex: 1; min-width: 0; }
+  .folder button { border-radius: 8px; }
+  .hidden { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  label.button { position: relative; cursor: pointer; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0.3rem 0.7rem; }
+  label.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+  label.button:focus-within { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .drop { position: fixed; inset: auto 1rem 1rem 1rem; z-index: 5; text-align: center; padding: 1.5rem; background: var(--panel); border: 2px dashed var(--accent); border-radius: 8px; pointer-events: none; }
   .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(8rem, 1fr)); gap: 3px; list-style: none; margin: 0 0 0.75rem; padding: 0; }
   li { position: relative; aspect-ratio: 1; }
   .tile { display: block; width: 100%; height: 100%; padding: 0; overflow: hidden; border-radius: 4px; }

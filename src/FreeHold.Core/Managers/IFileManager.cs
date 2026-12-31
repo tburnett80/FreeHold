@@ -9,6 +9,10 @@ public interface IFileManager
     /// </summary>
     Task<UploadResult> UploadAsync(UploadRequest request, CancellationToken cancellationToken = default);
 
+    /// <summary>Renames a file or moves it to another folder. Its content stays as it is.</summary>
+    Task<FileDetailsResult> ChangeDetailsAsync(
+        FileDetailsChange change, CancellationToken cancellationToken = default);
+
     /// <summary>
     /// How much of a file the server has: the offset to continue an upload from. The whole size once the file is
     /// stored, and zero when there is nothing.

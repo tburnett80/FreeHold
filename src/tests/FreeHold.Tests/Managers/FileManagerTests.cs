@@ -24,6 +24,7 @@ public sealed class FileManagerTests
     private readonly Mock<IFileContentAccessor> _contents = new();
     private readonly Mock<IThumbnailAccessor> _thumbnails = new();
     private readonly Mock<IRecordAccessor> _records = new();
+    private readonly Mock<IFolderAccessor> _folders = new();
     private readonly Mock<TimeProvider> _time = new();
     private readonly FileManager _manager;
 
@@ -36,6 +37,7 @@ public sealed class FileManagerTests
         SetupCommit().ReturnsAsync("7/Undated/a.jpg");
         SetAdd(AddFileOutcome.Added);
         SetFolderUsable(true);
+        _folders.Setup(f => f.ListAsync(It.IsAny<long>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
         _manager = new FileManager(
             _users.Object,
             _index.Object,
@@ -48,6 +50,7 @@ public sealed class FileManagerTests
             new BinRetention(TimeSpan.FromDays(30)),
             new RemovedRetention(TimeSpan.FromDays(10)),
             _records.Object,
+            _folders.Object,
             new AccessSettings(["boss"], ["boss@example.test"], true),
             new UploadRetention(TimeSpan.FromDays(7)),
             _time.Object,
@@ -942,4 +945,85 @@ public sealed class FileManagerTests
 
         Assert.IsEmpty(await _manager.ListFoldersAsync(Caller, TestContext.CancellationToken));
     }
+
+    [TestMethod]
+    public async Task ChangeDetailsAsync_FileChangedMeanwhile_DropsTheNewCopyOnly()
+    {
+        var file = Movable();
+
+        var result = await RenameAsync(file);
+
+        Assert.AreEqual(FileDetailsOutcome.Busy, result.Outcome);
+        _contents.Verify(c => c.RemoveAsync("7/Family/b.jpg", It.IsAny<CancellationToken>()), Times.Once);
+        VerifyDeleted(Times.Never());
+    }
+
+    [TestMethod]
+    public async Task ChangeDetailsAsync_UnclearWhetherTheRowChanged_KeepsBothCopies()
+    {
+        var file = Movable();
+        SetupSwitch().ThrowsAsync(new DataStoreException("down", new TimeoutException()));
+
+        await Assert.ThrowsExactlyAsync<DataStoreException>(() => RenameAsync(file));
+
+        _contents.Verify(c => c.RemoveAsync(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [TestMethod]
+    public async Task ChangeDetailsAsync_NoRoom_ChangesNothing()
+    {
+        var file = Movable();
+        SetupLink().ThrowsAsync(new StorageFullException());
+
+        Assert.AreEqual(FileDetailsOutcome.ServerStorageFull, (await RenameAsync(file)).Outcome);
+        SetupSwitch().ThrowsAsync(new StorageFullException());
+        SetupLink().ReturnsAsync("7/Family/b.jpg");
+        Assert.AreEqual(FileDetailsOutcome.ServerStorageFull, (await RenameAsync(file)).Outcome);
+
+        _contents.Verify(c => c.RemoveAsync("7/Family/b.jpg", It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestMethod]
+    public async Task ChangeDetailsAsync_FolderTaken_IsRefused()
+    {
+        var file = Movable();
+        SetupLink().ThrowsAsync(new FolderUnavailableException());
+
+        Assert.AreEqual(FileDetailsOutcome.FolderUnavailable, (await RenameAsync(file)).Outcome);
+    }
+
+    [TestMethod]
+    [DataRow(EncryptionState.Converting)]
+    [DataRow(EncryptionState.Replacing)]
+    [DataRow(EncryptionState.Cancelling)]
+    public async Task ChangeDetailsAsync_WhileEncrypting_IsRefused(EncryptionState state)
+    {
+        var file = Movable();
+        SetUser(new UserRecord(UserId, null) { Encryption = state });
+
+        Assert.AreEqual(FileDetailsOutcome.EncryptionInProgress, (await RenameAsync(file)).Outcome);
+        _contents.VerifyNoOtherCalls();
+    }
+
+    private FileRecord Movable()
+    {
+        var file = Record(Guid.NewGuid(), Bytes) with { Path = "7/Family/a.jpg" };
+        SetFound(file);
+        SetupLink().ReturnsAsync("7/Family/b.jpg");
+        SetupSwitch().ReturnsAsync(false);
+        return file;
+    }
+
+    private Task<FileDetailsResult> RenameAsync(FileRecord file) =>
+        _manager.ChangeDetailsAsync(
+            new FileDetailsChange(Caller, file.PublicId, Name: "b.jpg"), TestContext.CancellationToken);
+
+    private Moq.Language.Flow.ISetup<IFileContentAccessor, Task<string>> SetupLink() =>
+        _contents.Setup(c => c.LinkAsync(
+            It.IsAny<Guid>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<string>(), It.IsAny<bool>(),
+            It.IsAny<CancellationToken>()));
+
+    private Moq.Language.Flow.ISetup<IFileIndexAccessor, Task<bool>> SetupSwitch() =>
+        _index.Setup(i => i.SwitchContentAsync(
+            UserId, It.IsAny<FileRecord>(), It.IsAny<string>(), It.IsAny<CancellationToken>()));
 }

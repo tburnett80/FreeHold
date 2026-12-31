@@ -84,7 +84,7 @@ public sealed class AdminController(IAdminManager admin) : ControllerBase
     };
 }
 
-/// <summary>Where the admin page signs in.</summary>
+/// <summary>Where the web app signs in from its Admin page.</summary>
 public sealed record AdminSignInDetails(string Authority, string ClientId);
 
 [ApiController]

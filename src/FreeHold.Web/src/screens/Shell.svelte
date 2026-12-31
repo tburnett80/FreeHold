@@ -1,11 +1,14 @@
 <script lang="ts">
   import { SignedOutError } from '../accessors/server.ts';
+  import type { Chosen } from '../accessors/chosen.ts';
   import type { Vault } from '../engines/vault.ts';
   import type { Account } from '../models.ts';
   import type { App } from '../setup.ts';
+  import Admin from './Admin.svelte';
   import Library from './Library.svelte';
   import Records from './Records.svelte';
   import Settings from './Settings.svelte';
+  import Upload from './Upload.svelte';
 
   let { app, account, vault, signOut, signedOut }: {
     app: App;
@@ -20,7 +23,7 @@
     ['deleted', 'Recently deleted'],
     ['settings', 'Settings'],
   ] as const;
-  type Page = (typeof pages)[number][0] | 'contacts' | 'events';
+  type Page = (typeof pages)[number][0] | 'contacts' | 'events' | 'admin';
 
   // svelte-ignore state_referenced_locally
   const managers = app.managers(vault);
@@ -29,11 +32,14 @@
   const folder = $derived(folderOf(address));
   let working = $state('');
   let problem = $state('');
+  let uploading = $state.raw<{ chosen: Chosen; folder: string } | null>(null);
+  /** Changes after an upload, so the folder is read again. */
+  let uploads = $state(0);
 
   /** Such as "#library/2026/12". */
   function pageOf(hash: string): Page {
     const name = hash.slice(1).split('/')[0];
-    return name === 'contacts' || name === 'events' ? name : (pages.find(([id]) => id === name)?.[0] ?? 'library');
+    return name === 'contacts' || name === 'events' || name === 'admin' ? name : (pages.find(([id]) => id === name)?.[0] ?? 'library');
   }
 
   function folderOf(hash: string): string {
@@ -65,7 +71,8 @@
   }
 </script>
 
-<svelte:window onhashchange={() => (address = location.hash)} />
+<!-- A message is about the page it came up on. -->
+<svelte:window onhashchange={() => { address = location.hash; problem = ''; }} />
 
 <header>
   <a class="brand" href="#library"><img src="/favicon.ico" alt="" width="28" height="28"> FreeHold</a>
@@ -73,6 +80,9 @@
     {#each pages as [id, name] (id)}
       <a href="#{id}" aria-current={page === id ? 'page' : undefined}>{name}</a>
     {/each}
+    {#if account.isAdmin}
+      <a href="#admin" aria-current={page === 'admin' ? 'page' : undefined}>Admin</a>
+    {/if}
   </nav>
   <button onclick={signOut}>Sign out</button>
 </header>
@@ -83,15 +93,26 @@
 
   {#if page === 'library' || page === 'deleted'}
     <!-- Made anew for each folder, so nothing of one is left in another. -->
-    {#key `${page}/${folder}`}
-      <Library {app} {managers} {folder} {account} bin={page === 'deleted'} busy={working !== ''} {run} {report} />
+    {#key `${page}/${folder}/${uploads}`}
+      <Library
+        {app} {managers} {folder} {account} bin={page === 'deleted'} busy={working !== '' || uploading !== null}
+        {run} {report} upload={(chosen) => (uploading ??= { chosen, folder })}
+      />
     {/key}
   {:else if page === 'contacts' || page === 'events'}
     {#key page}
       <Records records={managers.records} kind={page} encrypted={vault.identity !== null} {report} />
     {/key}
+  {:else if page === 'admin'}
+    <Admin admin={app.admin} {signedOut} />
   {:else}
     <Settings {app} {account} encrypted={vault.identity !== null} {signOut} />
+  {/if}
+  {#if uploading}
+    <Upload
+      {managers} chosen={uploading.chosen} folder={uploading.folder} {report}
+      close={() => { uploading = null; uploads++; }}
+    />
   {/if}
 </main>
 

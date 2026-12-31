@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Theme } from '../accessors/preferences.ts';
+  import { sourceOf } from '../engines/about.ts';
   import type { Account } from '../models.ts';
   import type { App } from '../setup.ts';
   import { bytes } from './format.ts';
@@ -10,6 +11,8 @@
     encrypted: boolean;
     signOut: () => void;
   } = $props();
+
+  const source = sourceOf(__APP_VERSION__, __SOURCE_URL__);
 
   // svelte-ignore state_referenced_locally
   let theme = $state<Theme>(app.preferences.theme());
@@ -45,6 +48,15 @@
       <option value="dark">Dark</option>
     </select>
   </label>
+</section>
+
+<section class="panel">
+  <h2>About</h2>
+  <p>FreeHold is free software under the GNU Affero General Public License, version 3.</p>
+  <p class="row">
+    <a href="licenses.txt" target="_blank" rel="noopener">Licenses</a>
+    <a href={source.url} target="_blank" rel="noopener noreferrer">{source.label}</a>
+  </p>
 </section>
 
 <button onclick={signOut}>Sign out</button>

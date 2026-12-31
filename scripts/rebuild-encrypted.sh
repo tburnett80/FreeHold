@@ -74,6 +74,9 @@ while IFS= read -r -d '' info; do
         if [[ $name == ?*.* ]]; then name="${name%.*} (edited).${name##*.}"; else name="$name (edited)"; fi
     fi
 
+    # "/" is the top of the library.
+    if [ "$folder" = / ]; then folder=; fi
+
     target=$out/files
     IFS=/ read -r -a parts <<<"$folder"
     for part in "${parts[@]}"; do

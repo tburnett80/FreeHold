@@ -9,6 +9,9 @@ namespace FreeHold.Core.Engines;
 /// </summary>
 public sealed class LibraryPathEngine : ILibraryPathEngine
 {
+    /// <summary>How a client names the top of the library, the user's own folder.</summary>
+    public const string Top = "/";
+
     // Linux allows 255 bytes. The rest is room for the number added to a name that is taken.
     private const int MaxNameBytes = 200;
 
@@ -18,6 +21,8 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
     // The path column holds 1024 characters: this leaves room for the user's id and the file's name.
     private const int MaxFolderLength = 500;
     private const int MaxFolderDepth = 10;
+
+    private const string Undated = "Undated";
 
     private const string Refused = "<>:\"/\\|?*";
 
@@ -39,17 +44,26 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
 
         var safe = SafeName(name);
 
-        // In a year's folder, the names of the months are left for their folders.
-        if (IsYear(folder) && IsMonth(safe))
+        // In a year's folder, the names of the months are left for their folders, and at the top those of the years.
+        if ((IsYear(folder) && IsMonth(safe))
+            || (folder == Top && (IsYear(safe) || string.Equals(safe, Undated, StringComparison.OrdinalIgnoreCase))))
         {
             safe = "_" + safe;
         }
 
-        return new LibraryPlace(string.Create(CultureInfo.InvariantCulture, $"{userId}/{folder}"), safe, chosen);
+        var path = folder == Top
+            ? userId.ToString(CultureInfo.InvariantCulture)
+            : string.Create(CultureInfo.InvariantCulture, $"{userId}/{folder}");
+        return new LibraryPlace(path, safe, chosen);
     }
 
     public string? ReadFolder(string folder)
     {
+        if (folder == Top)
+        {
+            return Top;
+        }
+
         // Half a surrogate pair is no text, and cannot be normalized.
         if (folder.Length > 2 * MaxFolderLength || HasLoneSurrogate(folder))
         {
@@ -70,17 +84,24 @@ public sealed class LibraryPathEngine : ILibraryPathEngine
         return last > first ? path[(first + 1)..last] : "";
     }
 
+    public string NameOfFolder(string path) => FolderOf(path) is { Length: > 0 } folder ? folder : Top;
+
     public string? ChosenFolder(string path, DateTimeOffset? takenAt)
     {
-        // Files stored before the library have none. "undated" in another case is the same folder.
-        var folder = FolderOf(path);
-        return folder.Length == 0 || string.Equals(folder, DateFolder(takenAt), StringComparison.OrdinalIgnoreCase)
-            ? null
-            : folder;
+        // Content stored before the library is in no user's folder.
+        var first = path.IndexOf('/', StringComparison.Ordinal);
+        if (first < 0 || !long.TryParse(path.AsSpan(0, first), NumberStyles.None, CultureInfo.InvariantCulture, out _))
+        {
+            return null;
+        }
+
+        // "undated" in another case is the same folder.
+        var folder = NameOfFolder(path);
+        return string.Equals(folder, DateFolder(takenAt), StringComparison.OrdinalIgnoreCase) ? null : folder;
     }
 
     private static string DateFolder(DateTimeOffset? takenAt) =>
-        takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : "Undated";
+        takenAt is { } taken ? taken.ToString("yyyy'/'MM", CultureInfo.InvariantCulture) : Undated;
 
     private static bool IsFolderName(string name) =>
         name.Length > 0

@@ -8,20 +8,25 @@ import { WorkerRevealAccessor } from './accessors/reveal.ts';
 import { HttpServerAccessor } from './accessors/server.ts';
 import { OidcSignInAccessor } from './accessors/signIn.ts';
 import type { Vault } from './engines/vault.ts';
+import { DefaultAdminManager, type AdminManager } from './managers/admin.ts';
 import { DefaultLibraryManager, type LibraryManager } from './managers/library.ts';
 import { DefaultRecordsManager, type RecordsManager } from './managers/records.ts';
 import { DefaultSessionManager, type SessionManager } from './managers/session.ts';
 import { DefaultTransferManager, type TransferManager } from './managers/transfer.ts';
+import { DefaultUploadManager, type UploadManager } from './managers/upload.ts';
 
 /** What works with one account's data, once it is known how to open it. */
 export interface Managers {
   library: LibraryManager;
   transfer: TransferManager;
   records: RecordsManager;
+  upload: UploadManager;
 }
 
 export interface App {
   session: SessionManager;
+  /** Needs no key: an admin who only runs the server never has to give one. */
+  admin: AdminManager;
   preferences: PreferencesAccessor;
   /** Whether saving goes to disk as it arrives. */
   streams: boolean;
@@ -54,13 +59,18 @@ export async function setUp(): Promise<App> {
   const worker = () => new Worker(new URL('./reveal.worker.ts', import.meta.url), { type: 'module' });
   return {
     session: new DefaultSessionManager(signIn, server, keys),
+    admin: new DefaultAdminManager(server),
     preferences: new BrowserPreferencesAccessor(localStorage, document.documentElement),
     streams: saving.streams,
-    managers: (vault) => ({
-      library: new DefaultLibraryManager(
-        server, vault, vault.identity && new WorkerRevealAccessor(vault.identity, worker, workers), cache),
-      transfer: new DefaultTransferManager(server, vault, saving, new BrowserPictureAccessor()),
-      records: new DefaultRecordsManager(server, vault),
-    }),
+    managers: (vault) => {
+      const pictures = new BrowserPictureAccessor();
+      return {
+        library: new DefaultLibraryManager(
+          server, vault, vault.identity && new WorkerRevealAccessor(vault.identity, worker, workers), cache),
+        transfer: new DefaultTransferManager(server, vault, saving, pictures),
+        records: new DefaultRecordsManager(server, vault, saving),
+        upload: new DefaultUploadManager(server, vault, pictures),
+      };
+    },
   };
 }

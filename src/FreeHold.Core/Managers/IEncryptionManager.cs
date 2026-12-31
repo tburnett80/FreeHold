@@ -28,8 +28,12 @@ public interface IEncryptionManager
     Task<IReadOnlyList<SkippedItem>?> SetCodesAsync(
         UserIdentity user, CodeSet codes, CancellationToken cancellationToken = default);
 
+    /// <param name="movesFolders">The caller re-locks stored folders while it replaces the key.</param>
     Task<EncryptionResult> StartReplacementAsync(
-        UserIdentity user, string publicKey, CancellationToken cancellationToken = default);
+        UserIdentity user,
+        string publicKey,
+        bool movesFolders = false,
+        CancellationToken cancellationToken = default);
 
     Task<EncryptionResult> CancelReplacementAsync(
         UserIdentity user, CancellationToken cancellationToken = default);

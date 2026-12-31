@@ -12,9 +12,10 @@ public sealed record EncryptionStatus(
     long ThumbnailsRemaining,
     long RecordsRemaining,
     string? Error,
-    IReadOnlyList<FailedItem> Failed);
+    IReadOnlyList<FailedItem> Failed,
+    long FoldersRemaining = 0);
 
-/// <param name="Type">"file", "thumbnail", "record" or "replaced".</param>
+/// <param name="Type">"file", "thumbnail", "record", "replaced" or "folder".</param>
 /// <param name="Reason">"missing" or "corrupt".</param>
 public sealed record FailedItem(string Type, Guid Id, string? Kind, string Reason);
 
@@ -35,6 +36,9 @@ public enum EncryptionOutcome
     NotReplacing,
     NotSigning,
     WrongKey,
+
+    /// <summary>The app cannot re-lock the stored folders, so replacing the key would lose their names.</summary>
+    AppUpdateNeeded,
 }
 
 public sealed record EncryptionResult(EncryptionOutcome Outcome, long Missing = 0);
@@ -108,7 +112,15 @@ public sealed record ReplacementPage(
     IReadOnlyList<ThumbnailHeader> Thumbnails,
     IReadOnlyList<RecordHeader> Records,
     IReadOnlyList<VersionHeader> Replaced,
-    string? Next);
+    string? Next,
+    IReadOnlyList<FolderHeader> Folders);
+
+/// <param name="Info">The whole stored age file of the folder's details.</param>
+/// <param name="Sha256">Of "Info".</param>
+public sealed record FolderHeader(Guid Id, byte[] Info, string Sha256);
+
+/// <param name="Sha256">Of the details file the new one was made from.</param>
+public sealed record NewFolderHeader(Guid Id, string Sha256, byte[] Info);
 
 public sealed record NewFileHeader(Guid Id, string Sha256, byte[] Header, byte[] Info, string ContentTag);
 
@@ -132,10 +144,15 @@ public sealed record HeaderSet(
     IReadOnlyList<NewFileHeader>? Files = null,
     IReadOnlyList<NewThumbnailHeader>? Thumbnails = null,
     IReadOnlyList<NewRecordHeader>? Records = null,
-    IReadOnlyList<NewVersionHeader>? Replaced = null);
+    IReadOnlyList<NewVersionHeader>? Replaced = null,
+    IReadOnlyList<NewFolderHeader>? Folders = null);
 
 public sealed record ReplacementProgress(
-    long FilesRemaining, long ThumbnailsRemaining, long RecordsRemaining, IReadOnlyList<SkippedItem> Skipped);
+    long FilesRemaining,
+    long ThumbnailsRemaining,
+    long RecordsRemaining,
+    IReadOnlyList<SkippedItem> Skipped,
+    long FoldersRemaining = 0);
 
 public sealed record OtherKeyFile(Guid Id, string Key);
 
@@ -143,7 +160,10 @@ public sealed record OtherKeyRecord(string Kind, Guid Id, string Key);
 
 public sealed record OtherKeyVersion(Guid EntryId, string Kind, Guid Id, string Key);
 
+public sealed record OtherKeyFolder(Guid Id, string Key);
+
 public sealed record OtherKeyItems(
     IReadOnlyList<OtherKeyFile> Files,
     IReadOnlyList<OtherKeyRecord> Records,
-    IReadOnlyList<OtherKeyVersion> Replaced);
+    IReadOnlyList<OtherKeyVersion> Replaced,
+    IReadOnlyList<OtherKeyFolder> Folders);

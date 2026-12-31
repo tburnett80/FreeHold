@@ -236,7 +236,8 @@ public sealed class SetupTests
             new[]
             {
                 "Content-Digest", "Content-Disposition", "FreeHold-Content-Tag", "FreeHold-Edit-Of", "FreeHold-Folder",
-                "FreeHold-Group", "FreeHold-Info", "FreeHold-Key", "FreeHold-Taken-At", "id", "Upload-Offset",
+                "FreeHold-Group", "FreeHold-Info", "FreeHold-Key", "FreeHold-Taken-At", "id", "Upload-Length",
+                "Upload-Offset",
             },
             upload.GetProperty("parameters").EnumerateArray().Select(p => p.GetProperty("name").GetString()).Order());
         Assert.AreEqual("Bearer", document.RootElement.GetProperty("security")[0].EnumerateObject().Single().Name);

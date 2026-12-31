@@ -14,7 +14,7 @@ import { encrypt, encryptedFile, newIdentity, serverFile } from './helpers.ts';
 
 const page = (files: ServerChange[], liveCount: number, next: number, more = false): ChangePage =>
   ({ list: 'L', files, next, more, liveCount });
-const fake = (parts: object) => parts as unknown as ServerAccessor;
+const fake = (parts: object) => ({ storedFolders: async () => [], ...parts }) as unknown as ServerAccessor;
 
 async function made(identity: Awaited<ReturnType<typeof newIdentity>>, id: string) {
   return (await encryptedFile(identity, id, utf8(id))).file;

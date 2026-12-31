@@ -3,8 +3,11 @@ import type { CacheAccessor } from '../accessors/cache.ts';
 import type { RevealAccessor } from '../accessors/reveal.ts';
 import { ServerError, type ServerAccessor } from '../accessors/server.ts';
 import { cacheName, seal, unseal } from '../engines/cache.ts';
-import { children, isErased } from '../engines/library.ts';
+import { children, isErased, wholeItems } from '../engines/library.ts';
+import { newId } from '../engines/media.ts';
+import { dateFolder, freeName, isDateFolder, isWithin, parentOf, sameName } from '../engines/naming.ts';
 import type { Vault } from '../engines/vault.ts';
+import { base64 } from '../engines/bytes.ts';
 import type { ChangePage, FilePage, LibraryFile, Listing } from '../models.ts';
 
 export type Report = (listing: Listing) => boolean;
@@ -19,10 +22,46 @@ export interface LibraryManager {
   openDeleted(report: Report): Promise<void>;
   /** An address of the file's small picture, or null when there is none that can be opened. */
   thumbnail(file: LibraryFile): Promise<string | null>;
+  /** Takes a small picture that was just saved for the file, so that it shows without asking the server. */
+  keepThumbnail(file: LibraryFile, picture: Uint8Array<ArrayBuffer>): void;
   remove(files: LibraryFile[]): Promise<void>;
   restore(files: LibraryFile[]): Promise<void>;
   erase(files: LibraryFile[]): Promise<void>;
   emptyBin(): Promise<void>;
+  /** Every folder there is, as whole paths. */
+  folders(): Promise<string[]>;
+  /** The files directly in a folder ("" for the top), all of them. */
+  filesIn(folder: string): Promise<LibraryFile[]>;
+  /** The files in a folder and in the folders below it. */
+  filesUnder(folder: string): Promise<LibraryFile[]>;
+  createFolder(path: string): Promise<void>;
+  /** Makes those that are not there yet. */
+  makeFolders(paths: string[]): Promise<void>;
+  /** Gives a file another name or folder. */
+  change(file: LibraryFile, to: { name?: string; folder?: string }): Promise<void>;
+  /** How many would get a name that another file in their folder has. */
+  clashes(changes: Relocation[]): Promise<number>;
+  /** Renames and moves files. Where a name is taken, the other file goes to Recently deleted, or this one is numbered. */
+  relocate(changes: Relocation[], taken: 'replace' | 'both'): Promise<void>;
+  /** Renames or moves a folder and everything in it, one file after the other. "done" is told how many are left. */
+  moveFolder(from: string, to: string, left?: (files: number) => void): Promise<void>;
+  /** Its files go to Recently deleted. */
+  deleteFolder(folder: string): Promise<void>;
+  /** Makes folders that are about to be emptied stay. */
+  keepFolders(folders: string[]): Promise<void>;
+}
+
+/** A file and the name and folder it is to have. */
+export interface Relocation {
+  file: LibraryFile;
+  name: string;
+  folder: string;
+}
+
+/** A folder the user made, with its path opened. */
+interface Stored {
+  id: string;
+  path: string;
 }
 
 /** Pictures asked for at once. */
@@ -69,16 +108,22 @@ export class DefaultLibraryManager implements LibraryManager {
     this.cache = cache;
   }
 
-  open(folder: string, report: Report): Promise<void> {
+  async open(folder: string, report: Report): Promise<void> {
     // The server is told no folders of encrypted files, so for those the whole list is read and sorted out here.
     if (this.vault.identity) {
-      return this.fromList(report, (files) => {
+      let made: string[] = [];
+      const view = (files: LibraryFile[]) => {
         const live = files.filter((file) => !file.deletedAt);
         return {
-          folders: children(live.map((file) => file.folder), folder),
+          folders: children([...live.map((file) => file.folder), ...made], folder),
           files: live.filter((file) => file.folder === folder),
         };
-      });
+      };
+      // The list is shown as it is read, without waiting for the folders that were made.
+      const [, stored] = await Promise.all([this.fromList(report, view), this.stored()]);
+      made = stored.map((each) => each.path);
+      if (made.length) report(view([...this.files.values()]));
+      return;
     }
     return this.fromServer(folder, report);
   }
@@ -92,12 +137,7 @@ export class DefaultLibraryManager implements LibraryManager {
 
   private async fromServer(folder: string, report: Report): Promise<void> {
     const folders = children(await this.server.folders(), folder);
-    // No file of an unencrypted account is at the top: one with no folder of its own is in its month's.
-    if (!folder) {
-      report({ folders, files: [] });
-      return;
-    }
-    await this.pages(folders, (after) => this.server.list(folder, after), report);
+    await this.pages(folders, (after) => this.server.list(folder || '/', after), report);
   }
 
   private async pages(folders: string[], ask: (after: string | null) => Promise<FilePage>, report: Report): Promise<void> {
@@ -290,6 +330,12 @@ export class DefaultLibraryManager implements LibraryManager {
     return picture;
   }
 
+  keepThumbnail(file: LibraryFile, picture: Uint8Array<ArrayBuffer>): void {
+    this.drop(file.id);
+    file.hasThumbnail = true;
+    this.pictures.set(file.id, Promise.resolve(URL.createObjectURL(new Blob([picture], { type: 'image/jpeg' }))));
+  }
+
   private drop(id: string): void {
     void this.pictures.get(id)?.then((url) => url && URL.revokeObjectURL(url));
     this.pictures.delete(id);
@@ -310,6 +356,7 @@ export class DefaultLibraryManager implements LibraryManager {
   }
 
   async remove(files: LibraryFile[]): Promise<void> {
+    await this.keepFolders(files.map((file) => file.folder));
     await this.each(files, (file) => this.server.remove(file.id));
   }
 
@@ -323,6 +370,193 @@ export class DefaultLibraryManager implements LibraryManager {
 
   emptyBin(): Promise<void> {
     return this.server.emptyBin();
+  }
+
+  async folders(): Promise<string[]> {
+    const paths = new Set<string>();
+    const add = (path: string) => {
+      const parts = path.split('/').filter(Boolean);
+      for (let i = 1; i <= parts.length; i++) paths.add(parts.slice(0, i).join('/'));
+    };
+    if (this.vault.identity) {
+      (await this.all()).forEach((file) => add(file.folder));
+      (await this.stored()).forEach((each) => add(each.path));
+    } else {
+      (await this.server.folders()).forEach(add);
+    }
+    return [...paths].sort((a, b) => a.localeCompare(b));
+  }
+
+  async filesIn(folder: string): Promise<LibraryFile[]> {
+    if (this.vault.identity) return (await this.all()).filter((file) => file.folder === folder);
+    let files: LibraryFile[] = [];
+    // A folder that is not there yet has none.
+    await this.pages([], (after) => this.server.list(folder || '/', after), (listing) => {
+      files = listing.files;
+      return true;
+    });
+    return files;
+  }
+
+  async filesUnder(folder: string): Promise<LibraryFile[]> {
+    if (this.vault.identity) return (await this.all()).filter((file) => isWithin(file.folder, folder));
+    const files: LibraryFile[] = [];
+    for (const each of (await this.folders()).filter((path) => isWithin(path, folder))) {
+      files.push(...await this.filesIn(each));
+    }
+    return files;
+  }
+
+  /** The files of an encrypted account that are not in Recently deleted. */
+  private async all(): Promise<LibraryFile[]> {
+    await this.update(() => true);
+    return [...this.files.values()].filter((file) => !file.deletedAt);
+  }
+
+  private async stored(): Promise<Stored[]> {
+    const found = await this.server.storedFolders();
+    const opened = await Promise.all(found.map(async ({ id, path, key, info }) => {
+      if (path !== null) return { id, path };
+      try {
+        const details = await this.vault.openDetails<{ path: string }>(info!, key);
+        return { id, path: details.path.split('/').filter((part) => part && part !== '.' && part !== '..').join('/') };
+      } catch {
+        // Locked to a key that is not open here.
+        return null;
+      }
+    }));
+    return opened.filter((each) => each !== null);
+  }
+
+  createFolder(path: string): Promise<void> {
+    return this.saveFolder(newId(), path);
+  }
+
+  async makeFolders(paths: string[]): Promise<void> {
+    if (!paths.length) return;
+    const there = new Set((await this.folders()).map(sameName));
+    for (const path of paths) {
+      if (!there.has(sameName(path))) await this.createFolder(path);
+    }
+  }
+
+  private async saveFolder(id: string, path: string): Promise<void> {
+    const identity = this.vault.identity;
+    await this.server.saveFolder(id, identity
+      ? { key: identity.publicKey, info: base64(await this.vault.sealDetails({ path })) }
+      : { path });
+  }
+
+  async keepFolders(folders: string[]): Promise<void> {
+    // The folders of the months come and go with their photos.
+    const wanted = [...new Set(folders)].filter((folder) => folder && !isDateFolder(folder));
+    if (!wanted.length) return;
+    const made = new Set((await this.stored()).map((each) => sameName(each.path)));
+    for (const folder of wanted) {
+      if (!made.has(sameName(folder))) await this.createFolder(folder);
+    }
+  }
+
+  async change(file: LibraryFile, to: { name?: string; folder?: string }): Promise<void> {
+    const name = to.name ?? file.name;
+    const folder = to.folder ?? file.folder;
+    if (name === file.name && folder === file.folder) return;
+    if (folder !== file.folder) await this.keepFolders([file.folder]);
+    await this.setDetails(file, name, folder);
+  }
+
+  /** Each with the files its name would be among, those being changed left out. */
+  private async among(changes: Relocation[]): Promise<{ change: Relocation; others: LibraryFile[] }[]> {
+    const moving = new Set(changes.map((change) => change.file.id));
+    const folders = new Map<string, LibraryFile[]>();
+    for (const { folder } of changes) {
+      if (!folders.has(folder)) {
+        folders.set(folder, (await this.filesIn(folder)).filter((file) => !moving.has(file.id)));
+      }
+    }
+    return changes.map((change) => ({ change, others: folders.get(change.folder)! }));
+  }
+
+  async clashes(changes: Relocation[]): Promise<number> {
+    return (await this.among(changes))
+      .filter(({ change, others }) => others.some((file) => sameName(file.name) === sameName(change.name))).length;
+  }
+
+  async relocate(changes: Relocation[], taken: 'replace' | 'both'): Promise<void> {
+    const used = new Map<string, Set<string>>();
+    const gone = new Set<string>();
+    for (const { change, others } of await this.among(changes)) {
+      let names = used.get(change.folder);
+      if (!names) used.set(change.folder, (names = new Set(others.map((file) => sameName(file.name)))));
+      const old = wholeItems(
+        others.filter((file) => sameName(file.name) === sameName(change.name)),
+        others.filter((file) => !change.file.groupId || file.groupId !== change.file.groupId));
+      const name = taken === 'both' ? freeName(change.name, names) : change.name;
+      names.add(sameName(name));
+      await this.change(change.file, { name, folder: change.folder });
+      // Only once the new one is in its place.
+      if (taken === 'replace') {
+        for (const id of old.filter((each) => !gone.has(each))) {
+          gone.add(id);
+          // Removed elsewhere meanwhile is as good as removed.
+          await this.server.remove(id).catch((error: unknown) => {
+            if (!(error instanceof ServerError && error.status === 404)) throw error;
+          });
+        }
+      }
+    }
+  }
+
+  private async setDetails(file: LibraryFile, name: string, folder: string): Promise<void> {
+    const identity = this.vault.identity;
+    if (!identity) {
+      await this.server.setDetails(file.id, {
+        name: name === file.name ? undefined : name,
+        folder: folder === file.folder ? undefined : folder || '/',
+      });
+      return;
+    }
+    if (file.unreadable) throw new Error(`${file.name}: this file cannot be opened with your key.`);
+    const info = await this.vault.sealDetails({
+      name,
+      contentType: file.contentType,
+      takenAt: file.takenAt,
+      // Null leaves it filed by its date.
+      folder: folder === dateFolder(file.takenAt) ? null : folder || '/',
+      sha256: file.sha256,
+      sizeBytes: file.sizeBytes,
+      editOf: file.editOf,
+    });
+    await this.server.setDetails(file.id, { key: identity.publicKey, info: base64(info) });
+  }
+
+  async moveFolder(from: string, to: string, left?: (files: number) => void): Promise<void> {
+    if (from === to) return;
+    if (isWithin(to, from) && sameName(to) !== sameName(from)) throw new Error('A folder cannot go into itself.');
+    const taken = (await this.folders()).filter((path) => !isWithin(path, from));
+    if (taken.some((path) => sameName(path) === sameName(to))) {
+      throw new Error('A folder with that name is already there.');
+    }
+    const files = await this.filesUnder(from);
+    const made = (await this.stored()).filter((each) => isWithin(each.path, from));
+    // Stored first, so that the folder is there whole if this stops halfway.
+    await this.keepFolders([parentOf(from)]);
+    if (!made.some((each) => each.path === from)) await this.createFolder(to);
+    let remaining = files.length;
+    for (const file of files) {
+      left?.(remaining--);
+      await this.setDetails(file, file.name, to + file.folder.slice(from.length));
+    }
+    for (const each of made) await this.saveFolder(each.id, to + each.path.slice(from.length));
+  }
+
+  async deleteFolder(folder: string): Promise<void> {
+    await this.keepFolders([parentOf(folder)]);
+    const files = await this.filesUnder(folder);
+    await this.each(files, (file) => this.server.remove(file.id));
+    for (const each of await this.stored()) {
+      if (isWithin(each.path, folder)) await this.server.deleteFolder(each.id);
+    }
   }
 
   /** One after the other. One already gone, as another device may have done it, does not stop the rest. */

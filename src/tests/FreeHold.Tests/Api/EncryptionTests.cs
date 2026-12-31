@@ -332,6 +332,135 @@ public sealed class EncryptionTests
         Assert.AreEqual("on", (await StatusAsync()).GetProperty("state").GetString());
     }
 
+    [TestMethod]
+    public async Task Folders_AreEncryptedWithTheAccount_AndFollowTheKey()
+    {
+        var id = Guid.NewGuid();
+        await AssertStatusAsync(
+            HttpStatusCode.NoContent,
+            _client.PutAsJsonAsync($"/api/v1/folders/{id}", new { path = "holiday-empty" }, Token));
+        await AssertStatusAsync(
+            HttpStatusCode.NoContent,
+            _client.PutAsJsonAsync("/api/v1/account/key", new { publicKey = FirstKey }, Token));
+
+        var sealedFolder = await FolderAsync();
+        Assert.AreEqual(FirstKey, sealedFolder.GetProperty("key").GetString());
+        Assert.AreEqual(JsonValueKind.Null, sealedFolder.GetProperty("path").ValueKind);
+        var first = sealedFolder.GetProperty("info").GetBytesFromBase64();
+        Assert.AreEqual("""{"path":"holiday-empty"}""", Encoding.UTF8.GetString(Open(first)));
+        AssertNoPlaintext();
+        Assert.AreEqual("on", (await StatusAsync()).GetProperty("state").GetString());
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync($"/api/v1/folders/{id}", new { path = "x" }, Token), "encryption_required");
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync($"/api/v1/folders/{id}", new { key = FirstKey, path = "x" }, Token),
+            "details_not_allowed");
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync($"/api/v1/folders/{id}", new { key = FirstKey, info = new byte[] { 1 } }, Token),
+            "not_encrypted");
+
+        // An app that would leave the name behind is turned away, and nothing changes.
+        await AssertRefusedAsync(await ReplaceAsync(SecondKey), "app_update_needed");
+        Assert.AreEqual("on", (await StatusAsync()).GetProperty("state").GetString());
+
+        await AssertStatusAsync(
+            HttpStatusCode.Accepted,
+            _client.PostAsJsonAsync(
+                "/api/v1/account/key/replacement", new { publicKey = SecondKey, folders = true }, Token));
+        Assert.AreEqual(1, (await StatusAsync()).GetProperty("foldersRemaining").GetInt32());
+        var listed = (await ItemsAsync()).GetProperty("folders").EnumerateArray().Single();
+        var info = await EncryptAsync([7], SecondKey);
+        var answer = await JsonAsync(await _client.PutAsJsonAsync(
+            "/api/v1/account/key/replacement/items",
+            new
+            {
+                key = SecondKey,
+                folders = new[]
+                {
+                    new { id, sha256 = listed.GetProperty("sha256").GetString(), info },
+                    new { id = Guid.NewGuid(), sha256 = (string?)Code('a'), info },
+                },
+            },
+            Token));
+        Assert.AreEqual(0, answer.GetProperty("foldersRemaining").GetInt32());
+        Assert.AreEqual("folder", answer.GetProperty("skipped")[0].GetProperty("type").GetString());
+
+        Assert.AreSequenceEqual(info, (await FolderAsync()).GetProperty("info").GetBytesFromBase64());
+    }
+
+    [TestMethod]
+    public async Task CancellingAReplacement_PutsTheOldFolderNamesBack()
+    {
+        var id = Guid.NewGuid();
+        var (file, binned, _) = await StoreThingsAsync();
+        await AssertStatusAsync(
+            HttpStatusCode.NoContent,
+            _client.PutAsJsonAsync($"/api/v1/folders/{id}", new { path = "holiday-empty" }, Token));
+        await TurnOnAsync(file, binned);
+        await SignAsync();
+        var before = (await FolderAsync()).GetProperty("info").GetBytesFromBase64();
+        await AssertStatusAsync(
+            HttpStatusCode.Accepted,
+            _client.PostAsJsonAsync(
+                "/api/v1/account/key/replacement", new { publicKey = SecondKey, folders = true }, Token));
+        var listed = (await ItemsAsync()).GetProperty("folders").EnumerateArray().Single();
+        await JsonAsync(await _client.PutAsJsonAsync(
+            "/api/v1/account/key/replacement/items",
+            new
+            {
+                key = SecondKey,
+                folders = new[]
+                {
+                    new
+                    {
+                        id,
+                        sha256 = listed.GetProperty("sha256").GetString(),
+                        info = await EncryptAsync([7], SecondKey),
+                    },
+                },
+            },
+            Token));
+
+        await AssertStatusAsync(
+            HttpStatusCode.Accepted, _client.DeleteAsync("/api/v1/account/key/replacement", Token));
+        await ProcessAsync();
+
+        var folder = await FolderAsync();
+        Assert.AreEqual(FirstKey, folder.GetProperty("key").GetString());
+        Assert.AreSequenceEqual(before, folder.GetProperty("info").GetBytesFromBase64());
+    }
+
+    [TestMethod]
+    public async Task Encrypted_DetailsChange_MovesTheFileAndKeepsItsContent()
+    {
+        await AssertStatusAsync(
+            HttpStatusCode.NoContent,
+            _client.PutAsJsonAsync("/api/v1/account/key", new { publicKey = FirstKey }, Token));
+        var id = Guid.NewGuid();
+        var content = await EncryptAsync(Picture, FirstKey);
+        await AssertStatusAsync(HttpStatusCode.Created, UploadEncryptedAsync(id, content, FirstKey));
+        var url = $"/api/v1/files/{id}/details";
+        var info = await EncryptAsync([9], FirstKey);
+
+        var changed = await JsonAsync(await _client.PutAsJsonAsync(url, new { key = FirstKey, info }, Token));
+
+        Assert.AreSequenceEqual(info, changed.GetProperty("info").GetBytesFromBase64());
+        Assert.AreSequenceEqual(content, await DownloadAsync(id));
+        var stored = Directory.GetFiles(
+            Path.Combine(_server.StorageRoot, "library"), "*.age", SearchOption.AllDirectories);
+        Assert.HasCount(2, stored.Where(f => new FileInfo(f).Length > 0).ToList());
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync(url, new { key = FirstKey, info, name = "x" }, Token), "details_not_allowed");
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync(url, new { key = FirstKey, info = new byte[] { 1 } }, Token),
+            "not_encrypted");
+        await AssertRefusedAsync(
+            await _client.PutAsJsonAsync(url, new { name = "x" }, Token), "encryption_required");
+    }
+
+    private async Task<JsonElement> FolderAsync() =>
+        (await JsonAsync(await _client.GetAsync("/api/v1/folders", Token))).GetProperty("folders")[0];
+
     private static string Code(char letter) => new(Convert.ToHexStringLower([(byte)letter])[0], 64);
 
     private string Stored(string name) =>

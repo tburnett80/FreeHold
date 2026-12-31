@@ -50,6 +50,7 @@ public sealed class UploadLeftoverTests : IDisposable
             new BinRetention(TimeSpan.FromDays(30)),
             new RemovedRetention(TimeSpan.FromDays(10)),
             new Mock<IRecordAccessor>().Object,
+            new Mock<IFolderAccessor>().Object,
             new AccessSettings([], [], true),
             new UploadRetention(TimeSpan.FromDays(7)),
             TimeProvider.System,

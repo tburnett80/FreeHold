@@ -19,8 +19,12 @@ public interface ILibraryPathEngine
     /// </summary>
     string? ReadFolder(string folder);
 
-    /// <summary>The folder, within its user's own, of a path in the library.</summary>
+    /// <summary>The folder, within its user's own, of a path in the library. Empty for the user's own folder.
+    /// </summary>
     string FolderOf(string path);
+
+    /// <summary>The folder of a path as clients are told it: "/" for the user's own folder.</summary>
+    string NameOfFolder(string path);
 
     /// <summary>
     /// The folder of a path when the user chose it, and null when it is the one the server files by date. A chosen

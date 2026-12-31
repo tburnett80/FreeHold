@@ -11,6 +11,12 @@ namespace FreeHold.Api.Controllers;
 /// <param name="PublicKey">The key encryption is about to be turned on with.</param>
 public sealed record ContentTagsBody(string PublicKey, IReadOnlyList<FileContentTag> Tags);
 
+/// <param name="Name">The new name of an unencrypted file. Null leaves it.</param>
+/// <param name="Folder">Its new folder, or "/" for the top. Null leaves it.</param>
+/// <param name="Key">The age recipient "info" is encrypted to.</param>
+/// <param name="Info">The whole new details file of an encrypted file.</param>
+public sealed record DetailsBody(string? Name = null, string? Folder = null, string? Key = null, byte[]? Info = null);
+
 [ApiController]
 [Route("api/v1/files")]
 [RequireAccess]
@@ -27,6 +33,7 @@ public sealed class FilesController(
     private const string TakenAtHeader = "FreeHold-Taken-At";
     private const string GroupHeader = "FreeHold-Group";
     private const string OffsetHeader = "Upload-Offset";
+    private const string LengthHeader = "Upload-Length";
     private const string FolderHeader = "FreeHold-Folder";
     private const string ContentTagHeader = "FreeHold-Content-Tag";
     private const string KeyHeader = "FreeHold-Key";
@@ -82,11 +89,14 @@ public sealed class FilesController(
     /// <param name="key">The age recipient the file is encrypted to. Required on an encrypted account.</param>
     /// <param name="info">The encrypted details file, as base64. Required with "FreeHold-Key".</param>
     /// <param name="editOf">The id of the file this is the edited version of.</param>
+    /// <param name="wholeLength">The size of the whole file, when it is sent in pieces. The body is then the piece
+    /// at the offset, and 204 says how much the server has until the last one.</param>
     [HttpPut("{id:guid}")]
     [RawBody]
     [DisableRequestSizeLimit] // The size limits are checked by the manager.
     [ProducesResponseType<StoredFile>(StatusCodes.Status201Created)]
     [ProducesResponseType<StoredFile>(StatusCodes.Status200OK)]
+    [ProducesResponseType(StatusCodes.Status204NoContent)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status408RequestTimeout)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
@@ -105,6 +115,7 @@ public sealed class FilesController(
         [FromHeader(Name = KeyHeader)] string? key = null,
         [FromHeader(Name = InfoHeader)] string? info = null,
         [FromHeader(Name = EditOfHeader)] string? editOf = null,
+        [FromHeader(Name = LengthHeader)] long? wholeLength = null,
         CancellationToken cancellationToken = default)
     {
         if (Request.ContentLength is not { } length)
@@ -115,6 +126,12 @@ public sealed class FilesController(
         if (offset < 0 || offset > long.MaxValue - length)
         {
             return Refuse(StatusCodes.Status400BadRequest, "invalid_offset", $"{OffsetHeader} is not valid.");
+        }
+
+        if (wholeLength < offset + length)
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest, "invalid_offset", $"The piece goes past {LengthHeader}.");
         }
 
         if (ContentDigest.ParseSha256(contentDigest) is not { } sha256)
@@ -232,7 +249,7 @@ public sealed class FilesController(
                 id,
                 name,
                 contentType,
-                offset + length,
+                wholeLength ?? offset + length,
                 sha256,
                 Request.Body,
                 taken,
@@ -242,7 +259,8 @@ public sealed class FilesController(
                 contentTag,
                 key,
                 details,
-                original),
+                original,
+                wholeLength is not null),
             cancellationToken);
 
         return result.Outcome switch
@@ -290,7 +308,70 @@ public sealed class FilesController(
                 "folder_unavailable",
                 "A file has the name of this folder, or it is a link. Choose another."),
             UploadOutcome.OffsetMismatch => RefuseOffset(result.OffsetBytes.GetValueOrDefault()),
+            UploadOutcome.Incomplete => Stored(result.OffsetBytes.GetValueOrDefault()),
             _ => throw new InvalidOperationException($"Unknown upload outcome: {result.Outcome}."),
+        };
+    }
+
+    /// <summary>
+    /// Renames a file or moves it to another folder. For an encrypted file, send the new details file and the key it
+    /// is encrypted to.
+    /// </summary>
+    [HttpPut("{id:guid}/details")]
+    [ProducesResponseType<StoredFile>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status507InsufficientStorage)]
+    public async Task<IActionResult> ChangeDetailsAsync(
+        Guid id, DetailsBody body, CancellationToken cancellationToken = default)
+    {
+        if (body.Name is { } name && !IsName(name))
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest,
+                "invalid_name",
+                $"A file name has 1 to {MaxNameLength} characters.");
+        }
+
+        if (body.Info is { Length: > MaxInfoBytes })
+        {
+            return Refuse(
+                StatusCodes.Status400BadRequest, "invalid_info", $"info is at most {MaxInfoBytes} bytes.");
+        }
+
+        var result = await files.ChangeDetailsAsync(
+            new FileDetailsChange(User.GetUserIdentity(), id, body.Name, body.Folder, body.Key, body.Info),
+            cancellationToken);
+        return result.Outcome switch
+        {
+            FileDetailsOutcome.Changed => Ok(result.File),
+            FileDetailsOutcome.FileNotFound => Refuse(
+                StatusCodes.Status404NotFound, "file_not_found", "You have no file with this id."),
+            FileDetailsOutcome.InvalidFolder => Refuse(
+                StatusCodes.Status400BadRequest, "invalid_folder", "folder does not name a usable folder."),
+            FileDetailsOutcome.FolderUnavailable => Refuse(
+                StatusCodes.Status409Conflict,
+                "folder_unavailable",
+                "A file has the name of this folder, or it is a link. Choose another."),
+            FileDetailsOutcome.EncryptionRequired => Refuse(
+                StatusCodes.Status409Conflict,
+                "encryption_required",
+                "The account is encrypted. Send the encrypted details."),
+            FileDetailsOutcome.WrongKey => RefuseKey(result.CurrentKey),
+            FileDetailsOutcome.NotEncrypted => Refuse(
+                StatusCodes.Status400BadRequest, "not_encrypted", "The details must be an age file."),
+            FileDetailsOutcome.DetailsNotAllowed => Refuse(
+                StatusCodes.Status400BadRequest,
+                "details_not_allowed",
+                "An encrypted file's name and folder go in info only."),
+            FileDetailsOutcome.EncryptionInProgress => Refuse(
+                StatusCodes.Status409Conflict, "encryption_in_progress", "The account is being encrypted. Try later."),
+            FileDetailsOutcome.ServerStorageFull => Refuse(
+                StatusCodes.Status507InsufficientStorage, "server_storage_full", "The server's storage is full."),
+            FileDetailsOutcome.Busy => Refuse(
+                StatusCodes.Status409Conflict, "busy", "The file changed meanwhile. Try again."),
+            _ => throw new InvalidOperationException($"Unknown outcome: {result.Outcome}."),
         };
     }
 
@@ -552,6 +633,15 @@ public sealed class FilesController(
         return NoContent();
     }
 
+    private NoContentResult Stored(long offset)
+    {
+        Response.Headers[OffsetHeader] = offset.ToString(CultureInfo.InvariantCulture);
+        return NoContent();
+    }
+
+    private static bool IsName(string name) =>
+        !string.IsNullOrWhiteSpace(name) && name.Length <= MaxNameLength && !name.Any(char.IsControl);
+
     private ObjectResult RefuseKey(string? current)
     {
         var refusal = Refuse(StatusCodes.Status409Conflict, "wrong_key", "The account takes another key.");
@@ -581,9 +671,7 @@ public sealed class FilesController(
         var name = header.FileNameStar.HasValue
             ? header.FileNameStar.Value
             : HeaderUtilities.RemoveQuotes(header.FileName).Value;
-        return string.IsNullOrWhiteSpace(name) || name.Length > MaxNameLength || name.Any(char.IsControl)
-            ? null
-            : name;
+        return name is not null && IsName(name) ? name : null;
     }
 
     private string? ReadContentType()

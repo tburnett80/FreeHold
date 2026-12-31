@@ -48,12 +48,26 @@ public sealed class WebAppEndpointTests
         Assert.AreEqual("app/", response.Headers.Location?.OriginalString);
     }
 
+    [TestMethod]
+    [DataRow("/admin/", "../app/#admin")]
+    [DataRow("/admin", "app/#admin")]
+    [DataRow("/admin/?code=c%2B1&state=s", "../app/?code=c%2B1&state=s#admin")]
+    public async Task OldAdminAddress_Visited_LeadsToTheWebAppsAdminPage(string address, string expected)
+    {
+        using var server = new TestServer();
+        using var client = server.CreateClient(new WebApplicationFactoryClientOptions { AllowAutoRedirect = false });
+
+        using var response = await client.GetAsync(address, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.Redirect, response.StatusCode);
+        Assert.AreEqual(expected, response.Headers.Location?.OriginalString);
+    }
+
     // The app's files are only in a built image, so these look at what is sent with them.
     [TestMethod]
     [DataRow("/app/", "media-src 'self' blob:", false)]
     [DataRow("/app/sw.js", "img-src 'self' blob: data:", false)]
     [DataRow("/app/heic-worker.js", "script-src 'self' 'wasm-unsafe-eval'", true)]
-    [DataRow("/admin/", "default-src 'self'", false)]
     public async Task Page_Served_AllowsOnlyWhatItNeeds(string path, string expected, bool webAssembly)
     {
         using var server = new TestServer();
