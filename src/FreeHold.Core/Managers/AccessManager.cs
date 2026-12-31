@@ -61,6 +61,9 @@ public sealed class AccessManager(
     {
         var record = await users.GetOrCreateAsync(user.Issuer, user.Subject, cancellationToken);
         await users.SetDeletedRetentionAsync(record.Id, days, cancellationToken);
+
+        // It changes when each file in the bin is erased, which clients keeping a list have to hear of.
+        await index.TouchDeletedAsync(record.Id, cancellationToken);
     }
 
     private static long? OrNone(long limit) => limit == long.MaxValue ? null : limit;

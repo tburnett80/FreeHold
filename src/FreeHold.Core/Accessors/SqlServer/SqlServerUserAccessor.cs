@@ -18,8 +18,8 @@ public sealed class SqlServerUserAccessor(DbDataSource dataSource, TimeProvider 
 
     private const string CreateSql =
         """
-        INSERT INTO users (public_id, issuer, subject, status, created_at)
-        VALUES (@public_id, @issuer, @subject, @status, @created_at)
+        INSERT INTO users (public_id, issuer, subject, status, created_at, list_id)
+        VALUES (@public_id, @issuer, @subject, @status, @created_at, @list_id)
         """;
 
     private const string ProfileSql = "UPDATE users SET display_name = @name, email = @email WHERE id = @user_id";
@@ -90,7 +90,8 @@ public sealed class SqlServerUserAccessor(DbDataSource dataSource, TimeProvider 
                 ("issuer", issuer),
                 ("subject", subject),
                 ("status", ToText(UserStatus.Pending)),
-                ("created_at", timeProvider.GetUtcNow()));
+                ("created_at", timeProvider.GetUtcNow()),
+            ("list_id", ToText(Guid.NewGuid())));
         }
         catch (DataStoreException)
         {

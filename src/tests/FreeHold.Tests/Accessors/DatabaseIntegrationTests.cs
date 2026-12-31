@@ -86,8 +86,8 @@ public sealed class DatabaseIntegrationTests : IDisposable
             connection,
             null,
             """
-            INSERT INTO users (public_id, issuer, subject, status, storage_limit_bytes, created_at)
-            VALUES (@public_id, @issuer, @subject, 'approved', 123, CURRENT_TIMESTAMP)
+            INSERT INTO users (public_id, issuer, subject, status, storage_limit_bytes, created_at, list_id)
+            VALUES (@public_id, @issuer, @subject, 'approved', 123, CURRENT_TIMESTAMP, 'list')
             """,
             ("public_id", Guid.NewGuid().ToString()),
             ("issuer", Issuer),
@@ -113,7 +113,7 @@ public sealed class DatabaseIntegrationTests : IDisposable
 
         Assert.IsNotNull(found);
         Assert.AreSequenceEqual(file.Sha256, found.Sha256);
-        Assert.AreEqual(file, found with { Sha256 = file.Sha256 });
+        Assert.AreEqual(file with { Version = 1 }, found with { Sha256 = file.Sha256 });
         Assert.AreEqual(file.SizeBytes, await _index.GetUsedBytesAsync(user, Token));
     }
 
@@ -422,8 +422,8 @@ public sealed class DatabaseIntegrationTests : IDisposable
             unfinished,
             """
             INSERT INTO files (
-                user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at)
-            VALUES (@user_id, @public_id, @storage_key, 'a', 'text/plain', 1, '0000000000000000000000000000000000000000000000000000000000000000', CURRENT_TIMESTAMP)
+                user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at, version)
+            VALUES (@user_id, @public_id, @storage_key, 'a', 'text/plain', 1, '0000000000000000000000000000000000000000000000000000000000000000', CURRENT_TIMESTAMP, 1)
             """,
             ("user_id", user),
             ("public_id", file.PublicId.ToString()),
@@ -463,6 +463,222 @@ public sealed class DatabaseIntegrationTests : IDisposable
         var denied = await Assert.ThrowsAsync<DbException>(() => ExecuteAsync(connection, null, sql));
 
         Assert.IsTrue(TestDatabase.IsPermissionDenied(denied), denied.Message);
+    }
+
+    [TestMethod]
+    public async Task Changes_EveryWriteToAFile_GivesItAVersionAboveAllEarlierOnes()
+    {
+        var user = await NewUserAsync();
+        var file = NewFile(1) with { Path = "1/a" };
+        var edit = NewFile(1) with { EditOf = file.PublicId };
+        var first = new ThumbnailDetails(Guid.NewGuid(), "k", null, new byte[32]);
+        var when = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        long last = 0;
+
+        // Each step is one write, and names every file it is expected to report.
+        async Task RaisesAsync(Func<Task> write, params Guid[] expected)
+        {
+            await write();
+            var changes = await _index.ListChangesAsync(user, last, 10, Token);
+            Assert.AreSequenceEqual(expected, changes.Files.Select(f => f.PublicId));
+            Assert.AreEqual(changes.Files.Count, changes.Files.Select(f => f.Version).Distinct().Count());
+            Assert.AreEqual(changes.Files[^1].Version, changes.LastVersion);
+            last = changes.LastVersion;
+        }
+
+        var id = file.PublicId;
+        await RaisesAsync(() => _index.AddAsync(user, file, 100, Token), id);
+        await RaisesAsync(() => _index.MarkDeletedAsync(user, id, when, Token), id);
+        await RaisesAsync(() => _index.TouchDeletedAsync(user, Token), id);
+        await RaisesAsync(() => _index.RestoreAsync(user, id, Token), id);
+        await RaisesAsync(() => _index.SetContentTagAsync(user, id, "tag", "age1key", Token), id);
+        await RaisesAsync(() => _index.SetThumbnailAsync(user, id, first, null, Token), id);
+        await RaisesAsync(() => _index.SetThumbnailCodeAsync(user, id, new byte[32], "code", Token), id);
+        await RaisesAsync(() => _index.ClearThumbnailAsync(user, id, first.Id, Token), id);
+        await RaisesAsync(() => _index.ClearReplacedAsync(user, id, Token), id);
+        await RaisesAsync(
+            () => _index.SwitchContentAsync(user, file with { Path = "1/b" }, "1/a", Token), id);
+        await RaisesAsync(() => _index.AddAsync(user, edit, 100, Token), edit.PublicId);
+        // A newer edit moves the earlier one to the bin, which is a second write.
+        var earlier = edit.PublicId;
+        edit = NewFile(1) with { EditOf = id };
+        await RaisesAsync(() => _index.AddAsync(user, edit, 100, Token), edit.PublicId, earlier);
+        await RaisesAsync(() => _index.MarkDeletedAsync(user, id, when, Token), id);
+        await RaisesAsync(() => _index.MarkErasedAsync(user, id, when, Token), id);
+        await RaisesAsync(() => _index.ScrubErasedAsync(user, Token), id);
+        await RaisesAsync(() => _index.MarkDeletedAsync(user, edit.PublicId, when, Token), edit.PublicId);
+        await RaisesAsync(() => _index.MarkExpiredErasedAsync(user, when, when, Token), edit.PublicId);
+
+        var others = new[] { NewFile(1), NewFile(1) };
+        foreach (var other in others)
+        {
+            await RaisesAsync(() => _index.AddAsync(user, other, 100, Token), other.PublicId);
+        }
+
+        var both = others.Select(f => f.PublicId).ToArray();
+        // The earlier edit, still in the bin, is erased with them.
+        await RaisesAsync(() => _index.MarkAllErasedAsync(user, when, Token), [earlier, .. both]);
+
+        // Writes that find nothing to change raise nothing, so a client is not sent the same files over and over.
+        await _index.ScrubErasedAsync(user, Token);
+        last = (await _index.ListChangesAsync(user, 0, 10, Token)).LastVersion;
+        await _index.ScrubErasedAsync(user, Token);
+        await _index.MarkExpiredErasedAsync(user, when, when, Token);
+        await _index.MarkAllErasedAsync(user, when, Token);
+        await _index.TouchDeletedAsync(user, Token);
+        Assert.IsEmpty((await _index.ListChangesAsync(user, last, 10, Token)).Files);
+    }
+
+    [TestMethod]
+    public async Task Changes_ReadInPagesWhileFilesChange_EndWithEveryFilesLatestState()
+    {
+        var user = await NewUserAsync();
+        var files = Enumerable.Range(0, 5).Select(_ => NewFile(1)).ToArray();
+        foreach (var file in files)
+        {
+            await _index.AddAsync(user, file, 100, Token);
+        }
+
+        var first = await _index.ListChangesAsync(user, 0, 2, Token);
+        await _index.MarkDeletedAsync(user, files[0].PublicId, DateTimeOffset.UnixEpoch, Token);
+        await _index.MarkDeletedAsync(user, files[3].PublicId, DateTimeOffset.UnixEpoch, Token);
+        var seen = first.Files.ToDictionary(f => f.PublicId);
+        var after = first.Files[^1].Version;
+        while ((await _index.ListChangesAsync(user, after, 2, Token)).Files is { Count: > 0 } page)
+        {
+            foreach (var file in page)
+            {
+                seen[file.PublicId] = file;
+            }
+
+            after = page[^1].Version;
+        }
+
+        Assert.HasCount(5, seen);
+        Assert.AreEqual(3, seen.Values.Count(f => f.DeletedAt is null));
+        Assert.AreEqual(3, (await _index.ListChangesAsync(user, after, 2, Token)).LiveCount);
+    }
+
+    [TestMethod]
+    public async Task Changes_WritesAtTheSameTime_NeverShareAVersion()
+    {
+        var user = await NewUserAsync();
+        var kept = Enumerable.Range(0, 10).Select(_ => NewFile(1)).ToArray();
+        foreach (var file in kept)
+        {
+            await _index.AddAsync(user, file, 100, Token);
+        }
+
+        await Task.WhenAll(
+            kept.Select(f => (Task)_index.MarkDeletedAsync(user, f.PublicId, DateTimeOffset.UnixEpoch, Token))
+                .Concat(Enumerable.Range(0, 10).Select(_ => (Task)_index.AddAsync(user, NewFile(1), 100, Token))));
+
+        var changes = await _index.ListChangesAsync(user, 0, 100, Token);
+        Assert.HasCount(20, changes.Files.Select(f => f.Version).Distinct());
+        Assert.AreEqual(10, changes.LiveCount);
+    }
+
+    // Every kind of write, for several users at once, while the reads that cover all users go on.
+    [TestMethod]
+    public async Task Changes_UsersWritingAtTheSameTime_AllSucceed()
+    {
+        var when = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var users = new List<long>();
+        for (var i = 0; i < 6; i++)
+        {
+            users.Add(await NewUserAsync());
+        }
+
+        async Task WriteAsync(long user)
+        {
+            for (var round = 0; round < 5; round++)
+            {
+                var file = NewFile(1) with { Path = $"{user}/{round}" };
+                var first = new ThumbnailDetails(Guid.NewGuid());
+                await _index.AddAsync(user, file, long.MaxValue, Token);
+                await _index.AddAsync(user, NewFile(1) with { EditOf = file.PublicId }, long.MaxValue, Token);
+                await _index.AddAsync(user, NewFile(1) with { EditOf = file.PublicId }, long.MaxValue, Token);
+                await _index.SetThumbnailAsync(user, file.PublicId, first, null, Token);
+                await _index.ClearThumbnailAsync(user, file.PublicId, first.Id, Token);
+                await _index.ClearReplacedAsync(user, file.PublicId, Token);
+                await _index.SwitchContentAsync(user, file with { Path = $"{user}/b{round}" }, file.Path!, Token);
+                await _index.MarkDeletedAsync(user, file.PublicId, when, Token);
+                await _index.TouchDeletedAsync(user, Token);
+                await _index.MarkErasedAsync(user, file.PublicId, when, Token);
+                await _index.ScrubErasedAsync(user, Token);
+                await _index.ListChangesAsync(user, 0, 10, Token);
+            }
+
+            await _index.MarkAllErasedAsync(user, when, Token);
+        }
+
+        var writers = Task.WhenAll(users.Select(user => Task.Run(() => WriteAsync(user), Token)));
+        while (!writers.IsCompleted)
+        {
+            await _index.GetUsageAsync(Token);
+            await _index.ListErasedAsync(Token);
+        }
+
+        await writers;
+
+        foreach (var user in users)
+        {
+            var changes = await _index.ListChangesAsync(user, 0, 100, Token);
+            Assert.AreEqual((15, 0L), (changes.Files.Count, changes.LiveCount));
+            Assert.HasCount(15, changes.Files.Select(f => f.Version).Distinct());
+        }
+    }
+
+    // Forces the deadlock, to see that the driver's report of it is recognised and the write is run again.
+    [TestMethod]
+    [DoNotParallelize] // It deadlocks on purpose, and must not catch another test's write in it.
+    public async Task Files_WriteEndedByADeadlockOnSqlServer_IsRunAgain()
+    {
+        if (TestDatabase.Provider != DatabaseProvider.SqlServer)
+        {
+            // Not skipped, because a skipped test fails CI. Only SQL Server's accessors run a write again.
+            TestContext.WriteLine("Only checked on SQL Server.");
+            return;
+        }
+
+        var user = await NewUserAsync();
+        var file = NewFile(1);
+        await _index.AddAsync(user, file, 100, Token);
+        await using var connection = await _database.OpenConnectionAsync(Token);
+        await using var other = await connection.BeginTransactionAsync(Token);
+        await ExecuteAsync(connection, other, "SET DEADLOCK_PRIORITY HIGH");
+        // By the row's primary key, so that no other row is locked.
+        await using var find = connection.CreateCommand();
+        find.Transaction = other;
+        find.CommandText = $"SELECT id FROM files WHERE user_id = {user}";
+        var row = (long)(await find.ExecuteScalarAsync(Token))!;
+        await ExecuteAsync(connection, other, "UPDATE files SET version = version WHERE id = @id", ("id", row));
+
+        // Holds the user's row and waits for the file's, which the other transaction has.
+        var write = Task.Run(() => _index.MarkDeletedAsync(user, file.PublicId, DateTimeOffset.UnixEpoch, Token), Token);
+        await Task.Delay(1000, Token);
+        Assert.IsFalse(write.IsCompleted);
+        await ExecuteAsync(connection, other, TestDatabase.LockUserSql, ("user_id", user));
+        await other.CommitAsync(Token);
+
+        Assert.IsTrue(await write);
+        Assert.IsNotNull((await _index.FindAsync(user, file.PublicId, Token))?.DeletedAt);
+    }
+
+    [TestMethod]
+    public async Task Changes_EachUser_HasTheirOwnListAndVersions()
+    {
+        var first = await NewUserAsync();
+        var second = await NewUserAsync();
+        await _index.AddAsync(first, NewFile(1), 100, Token);
+
+        var mine = await _index.ListChangesAsync(first, 0, 10, Token);
+        var theirs = await _index.ListChangesAsync(second, 0, 10, Token);
+
+        Assert.AreNotEqual(mine.ListId, theirs.ListId);
+        Assert.AreEqual(mine.ListId, (await _index.ListChangesAsync(first, 1, 10, Token)).ListId);
+        Assert.AreEqual((0L, 0L), (theirs.LastVersion, theirs.LiveCount));
+        Assert.IsEmpty(theirs.Files);
     }
 
     private static string NewSubject() => Guid.NewGuid().ToString();

@@ -28,6 +28,18 @@ public interface IFileIndexAccessor
     Task<IReadOnlyList<FileRecord>> ListDeletedAsync(
         long userId, Guid? afterPublicId, int limit, CancellationToken cancellationToken = default);
 
+    /// <summary>
+    /// The user's files changed after a version, in version order, deleted and erased ones too, with what a client
+    /// needs to tell whether it can rely on them. All of it is read at one moment.
+    /// </summary>
+    Task<FileChanges> ListChangesAsync(
+        long userId, long after, int limit, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Gives the files in the user's bin new versions, for when what is said about them changes without their rows.
+    /// </summary>
+    Task TouchDeletedAsync(long userId, CancellationToken cancellationToken = default);
+
     /// <summary>Marks a file as deleted. False when the user has no such file that is not deleted already.</summary>
     Task<bool> MarkDeletedAsync(
         long userId, Guid publicId, DateTimeOffset deletedAt, CancellationToken cancellationToken = default);
@@ -144,6 +156,7 @@ public sealed record ThumbnailDetails(Guid Id, string? Key = null, string? Code 
 /// <param name="EncryptionKey">The age recipient of the stored content. Null when it is not encrypted.</param>
 /// <param name="EditOf">The file this is the edited version of.</param>
 /// <param name="ReplacedPath">An old copy that is still to be deleted.</param>
+/// <param name="Version">Rises with every change to the file's row, among all of the user's files.</param>
 public sealed record FileRecord(
     Guid PublicId,
     Guid StorageKey,
@@ -163,7 +176,13 @@ public sealed record FileRecord(
     Guid? EditOf = null,
     ThumbnailDetails? Thumbnail = null,
     string? ReplacedPath = null,
-    Guid? ReplacedThumbnailId = null);
+    Guid? ReplacedThumbnailId = null,
+    long Version = 0);
+
+/// <param name="ListId">Changes when the database is rebuilt, so versions from before mean nothing.</param>
+/// <param name="LastVersion">The highest version of the user's files. 0 when there are none.</param>
+/// <param name="LiveCount">How many of the user's files are neither deleted nor erased.</param>
+public sealed record FileChanges(string ListId, long LastVersion, long LiveCount, IReadOnlyList<FileRecord> Files);
 
 public sealed record UserUsage(long UserId, long Files, long Bytes);
 

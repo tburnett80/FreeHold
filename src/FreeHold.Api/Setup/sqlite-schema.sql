@@ -23,6 +23,7 @@ CREATE TABLE users (
     encryption_state       VARCHAR(10)              DEFAULT 'off' NOT NULL
         CHECK (encryption_state IN ('off', 'converting', 'signing', 'on', 'replacing', 'cancelling')),
     created_at             TIMESTAMP WITH TIME ZONE NOT NULL,
+    list_id                VARCHAR(36)              NOT NULL, -- names this user's list of file changes
     UNIQUE (issuer, subject)
 );
 
@@ -51,11 +52,15 @@ CREATE TABLE files (
     thumbnail_payload_sha256 VARCHAR(64),         -- of the thumbnail without its age header
     replaced_path            NATIONAL CHARACTER VARYING(1024), -- an old copy that is still to be deleted
     replaced_thumbnail_id    VARCHAR(36),                      -- likewise
+    version                  BIGINT              NOT NULL, -- rises with every change to the row
     UNIQUE (user_id, public_id)
 );
 
 -- Lists a user's files in the order they were added.
 CREATE INDEX files_user_id_id ON files (user_id, id);
+
+-- Lists a user's changes in order.
+CREATE INDEX files_user_id_version ON files (user_id, version);
 
 -- Limits an admin set for everyone. No row, or null: the server's settings apply. -1: no limit.
 CREATE TABLE server_limits (

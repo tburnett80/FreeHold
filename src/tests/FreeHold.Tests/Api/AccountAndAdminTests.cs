@@ -436,6 +436,68 @@ public sealed class AccountAndAdminTests : IDisposable
         Assert.Contains("No admin is named", failure.Message);
     }
 
+    [TestMethod]
+    public async Task Changes_AreSentOnce_InPages_WithErasedFilesNamedOnly()
+    {
+        var server = Server(("Access:RequireApproval", "false"));
+        using var user = Client(server, _user);
+        var kept = Guid.NewGuid();
+        var erased = Guid.NewGuid();
+
+        var empty = await JsonAsync(await user.GetAsync("/api/v1/files/changes", Token));
+        var list = empty.GetProperty("list").GetString();
+        Assert.AreEqual((0, 0L, false, 0L), Summary(empty));
+
+        await AssertStatusAsync(HttpStatusCode.Created, UploadAsync(user, [1], id: kept));
+        await AssertStatusAsync(HttpStatusCode.Created, UploadAsync(user, [2], id: erased));
+        var first = await JsonAsync(await user.GetAsync($"/api/v1/files/changes?list={list}&after=0&limit=1", Token));
+        Assert.AreEqual((1, 1L, true, 2L), Summary(first));
+        Assert.AreEqual(kept, first.GetProperty("files")[0].GetProperty("id").GetGuid());
+        var second = await JsonAsync(await user.GetAsync($"/api/v1/files/changes?list={list}&after=1&limit=1", Token));
+        Assert.AreEqual((1, 2L, false, 2L), Summary(second));
+        var unchanged = await JsonAsync(await user.GetAsync($"/api/v1/files/changes?list={list}&after=2", Token));
+        Assert.AreEqual((0, 2L, false, 2L), Summary(unchanged));
+
+        await AssertStatusAsync(HttpStatusCode.NoContent, user.DeleteAsync($"/api/v1/files/{erased}", Token));
+        var binned = await JsonAsync(await user.GetAsync($"/api/v1/files/changes?list={list}&after=2", Token));
+        Assert.AreEqual(1L, binned.GetProperty("liveCount").GetInt64());
+        Assert.AreNotEqual(JsonValueKind.Null, binned.GetProperty("files")[0].GetProperty("deletedAt").ValueKind);
+
+        // The time it is erased at is part of what a client keeps, so a new retention sends the file again.
+        var after = binned.GetProperty("next").GetInt64();
+        await AssertStatusAsync(HttpStatusCode.NoContent, user.PutAsJsonAsync(
+            "/api/v1/account/settings", new { deletedRetentionDays = 2 }, Token));
+        var retimed = await JsonAsync(
+            await user.GetAsync($"/api/v1/files/changes?list={list}&after={after}", Token));
+        var entry = retimed.GetProperty("files")[0];
+        Assert.AreEqual(
+            TimeSpan.FromDays(2),
+            entry.GetProperty("eraseAt").GetDateTimeOffset() - entry.GetProperty("deletedAt").GetDateTimeOffset());
+
+        after = retimed.GetProperty("next").GetInt64();
+        await AssertStatusAsync(HttpStatusCode.NoContent, user.DeleteAsync($"/api/v1/files/deleted/{erased}", Token));
+        var gone = (await JsonAsync(await user.GetAsync($"/api/v1/files/changes?list={list}&after={after}", Token)))
+            .GetProperty("files")[0];
+        Assert.AreSequenceEqual(new[] { "id", "erased" }, gone.EnumerateObject().Select(p => p.Name));
+        Assert.AreEqual(erased, gone.GetProperty("id").GetGuid());
+        Assert.IsTrue(gone.GetProperty("erased").GetBoolean());
+
+        foreach (var query in new[] { "list=another&after=0", "after=1", $"list={list}&after=1000000" })
+        {
+            await AssertRefusedAsync(
+                await user.GetAsync($"/api/v1/files/changes?{query}", Token), "list_reset", HttpStatusCode.Conflict);
+        }
+
+        foreach (var query in new[] { "after=-1", "limit=0", "limit=501" })
+        {
+            await AssertStatusAsync(HttpStatusCode.BadRequest, user.GetAsync($"/api/v1/files/changes?{query}", Token));
+        }
+
+        static (int Files, long Next, bool More, long Live) Summary(JsonElement page) =>
+            (page.GetProperty("files").GetArrayLength(), page.GetProperty("next").GetInt64(),
+                page.GetProperty("more").GetBoolean(), page.GetProperty("liveCount").GetInt64());
+    }
+
     private TestServer Server(params (string Setting, string Value)[] settings)
     {
         var server = new TestServer { DatabaseConnection = TestDatabase.ConnectionString }

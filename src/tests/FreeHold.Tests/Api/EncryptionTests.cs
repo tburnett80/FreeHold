@@ -61,9 +61,11 @@ public sealed class EncryptionTests
     public async Task TurningOn_EncryptsWhatIsStored_AndLeavesNoPlaintext()
     {
         var (file, binned, record) = await StoreThingsAsync();
+        var before = await JsonAsync(await _client.GetAsync("/api/v1/files/changes", Token));
 
         await TurnOnAsync(file, binned);
 
+        await AssertSentAgainAsync(before, FirstKey, file, binned);
         var status = await StatusAsync();
         Assert.AreEqual("signing", status.GetProperty("state").GetString());
         Assert.AreEqual(0, status.GetProperty("filesRemaining").GetInt32());
@@ -165,6 +167,7 @@ public sealed class EncryptionTests
         await TurnOnAsync(file, binned);
         await SignAsync();
         var before = await DownloadAsync(file);
+        var changes = await JsonAsync(await _client.GetAsync("/api/v1/files/changes", Token));
 
         await AssertStatusAsync(HttpStatusCode.Accepted, ReplaceAsync(SecondKey));
         await AssertRefusedAsync(await ReplaceAsync(FirstKey), "replacement_in_progress");
@@ -181,6 +184,7 @@ public sealed class EncryptionTests
         await AssertRefusedAsync(await _client.GetAsync("/api/v1/account/key/replacement/items", Token), "not_replacing");
         var others = await JsonAsync(await _client.GetAsync("/api/v1/account/key/others", Token));
         Assert.AreEqual(0, others.GetProperty("files").GetArrayLength());
+        await AssertSentAgainAsync(changes, SecondKey, file, binned);
     }
 
     [TestMethod]
@@ -366,6 +370,20 @@ public sealed class EncryptionTests
     }
 
     // A file, another in the bin, a thumbnail and a contact, all unencrypted.
+    // Each file rewritten since an earlier list of changes is in the next one, with its new key.
+    private async Task AssertSentAgainAsync(JsonElement earlier, string key, params Guid[] files)
+    {
+        var changes = await JsonAsync(await _client.GetAsync(
+            $"/api/v1/files/changes?list={earlier.GetProperty("list").GetString()}"
+                + $"&after={earlier.GetProperty("next").GetInt64()}",
+            Token));
+        var sent = changes.GetProperty("files").EnumerateArray()
+            .ToDictionary(f => f.GetProperty("id").GetGuid(), f => f.GetProperty("key").GetString());
+
+        Assert.AreSequenceEqual(files.Order(), sent.Keys.Order());
+        Assert.IsTrue(sent.Values.All(k => k == key));
+    }
+
     private async Task<(Guid File, Guid Binned, Guid Record)> StoreThingsAsync()
     {
         var file = Guid.NewGuid();

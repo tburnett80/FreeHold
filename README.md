@@ -35,6 +35,14 @@ The server runs in 512 MB. With less than it needs for many large contacts at on
 
 The server never changes an existing database. A version that needs new tables does not start on an old one.
 
+## Restoring a database backup
+
+After restoring the database from a backup, run this once with the database's owner account (the file itself for SQLite), with a value you have not used before, so that the apps load their lists afresh:
+
+```sql
+UPDATE users SET list_id = 'restored-2026-01-31';
+```
+
 ## Settings
 
 Set these as environment variables on the container.
