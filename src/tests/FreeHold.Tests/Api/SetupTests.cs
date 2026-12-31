@@ -6,6 +6,7 @@ using FreeHold.Core.Accessors.Postgres;
 using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Managers;
+using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.AspNetCore.TestHost;
@@ -171,6 +172,23 @@ public sealed class SetupTests
         using var server = new TestServer().With("Database:Provider", provider);
 
         Assert.ThrowsExactly<InvalidOperationException>(() => server.CreateClient());
+    }
+
+    [TestMethod]
+    [DataRow(null, true)]
+    [DataRow("true", false)]
+    public void SignIn_OverPlainHttp_OnlyWhereAllowed(string? allowed, bool requiresHttps)
+    {
+        using var server = new TestServer();
+        if (allowed is not null)
+        {
+            server.With("Authentication:AllowHttp", allowed);
+        }
+
+        var options = server.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
+            .Get(JwtBearerDefaults.AuthenticationScheme);
+
+        Assert.AreEqual(requiresHttps, options.RequireHttpsMetadata);
     }
 
     [TestMethod]

@@ -150,7 +150,7 @@
     <label class="row">
       To
       <select bind:value={destination}>
-        <option value="">Library</option>
+        <option value="">My files</option>
         {#each folders as each (each)}<option value={each}>{each}</option>{/each}
         {#if folder && !folders.includes(folder)}<option value={folder}>{folder}</option>{/if}
       </select>

@@ -19,11 +19,11 @@
   } = $props();
 
   const pages = [
-    ['library', 'Library'],
+    ['files', 'My files'],
     ['deleted', 'Recently deleted'],
     ['settings', 'Settings'],
   ] as const;
-  type Page = (typeof pages)[number][0] | 'contacts' | 'events' | 'admin';
+  type Page = (typeof pages)[number][0] | 'library' | 'contacts' | 'events' | 'admin';
 
   // svelte-ignore state_referenced_locally
   const managers = app.managers(vault);
@@ -36,10 +36,13 @@
   /** Changes after an upload, so the folder is read again. */
   let uploads = $state(0);
 
+  /** The pages reached from "My files", which is the top. */
+  const within: Page[] = ['library', 'contacts', 'events'];
+
   /** Such as "#library/2026/12". */
   function pageOf(hash: string): Page {
     const name = hash.slice(1).split('/')[0];
-    return name === 'contacts' || name === 'events' || name === 'admin' ? name : (pages.find(([id]) => id === name)?.[0] ?? 'library');
+    return within.includes(name as Page) || name === 'admin' ? name as Page : (pages.find(([id]) => id === name)?.[0] ?? 'files');
   }
 
   function folderOf(hash: string): string {
@@ -75,10 +78,10 @@
 <svelte:window onhashchange={() => { address = location.hash; problem = ''; }} />
 
 <header>
-  <a class="brand" href="#library"><img src="/favicon.ico" alt="" width="28" height="28"> FreeHold</a>
+  <a class="brand" href="#files"><img src="/favicon.ico" alt="" width="28" height="28"> FreeHold</a>
   <nav>
     {#each pages as [id, name] (id)}
-      <a href="#{id}" aria-current={page === id ? 'page' : undefined}>{name}</a>
+      <a href="#{id}" aria-current={page === id || (id === 'files' && within.includes(page)) ? 'page' : undefined}>{name}</a>
     {/each}
     {#if account.isAdmin}
       <a href="#admin" aria-current={page === 'admin' ? 'page' : undefined}>Admin</a>
@@ -91,11 +94,12 @@
   {#if problem}<p class="warning" role="alert">{problem}</p>{/if}
   {#if working}<p class="working" role="status">{working}</p>{/if}
 
-  {#if page === 'library' || page === 'deleted'}
+  {#if page === 'files' || page === 'library' || page === 'deleted'}
     <!-- Made anew for each folder, so nothing of one is left in another. -->
     {#key `${page}/${folder}/${uploads}`}
       <Library
-        {app} {managers} {folder} {account} bin={page === 'deleted'} busy={working !== '' || uploading !== null}
+        {app} {managers} {folder} {account} root={page === 'files'} bin={page === 'deleted'}
+        busy={working !== '' || uploading !== null}
         {run} {report} upload={(chosen) => (uploading ??= { chosen, folder })}
       />
     {/key}

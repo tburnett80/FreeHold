@@ -1,10 +1,14 @@
+using FreeHold.Core.Telemetry;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Configuration;
 using OpenTelemetry;
+using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
+using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 
 namespace Microsoft.Extensions.Hosting;
@@ -17,8 +21,18 @@ public static class Extensions
     private const string HealthEndpointPath = "/health";
     private const string AlivenessEndpointPath = "/alive";
 
+    /// <summary>The setting that turns telemetry on. It is off by default.</summary>
+    public const string TelemetryEnabledSetting = "Telemetry:Enabled";
+
+    private static readonly string[] EndpointSettings =
+    [
+        "OTEL_EXPORTER_OTLP_ENDPOINT", "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT", "OTEL_EXPORTER_OTLP_METRICS_ENDPOINT",
+        "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+    ];
+
     public static TBuilder AddServiceDefaults<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
     {
+        builder.Services.AddSafeLogging();
         builder.ConfigureOpenTelemetry();
 
         builder.AddDefaultHealthChecks();
@@ -37,49 +51,63 @@ public static class Extensions
         return builder;
     }
 
+    /// <summary>
+    /// Sends traces, metrics and log messages to the server owner's collector, only when Telemetry:Enabled is true.
+    /// While it is not, nothing of OpenTelemetry is set up.
+    /// </summary>
     public static TBuilder ConfigureOpenTelemetry<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
     {
-        builder.Logging.AddOpenTelemetry(logging =>
+        if (!builder.Configuration.GetValue<bool>(TelemetryEnabledSetting))
         {
-            logging.IncludeFormattedMessage = true;
-            logging.IncludeScopes = true;
-        });
-
-        builder.Services.AddOpenTelemetry()
-            .WithMetrics(metrics =>
-            {
-                metrics.AddAspNetCoreInstrumentation()
-                    .AddHttpClientInstrumentation()
-                    .AddRuntimeInstrumentation();
-            })
-            .WithTracing(tracing =>
-            {
-                tracing.AddSource(builder.Environment.ApplicationName)
-                    .AddAspNetCoreInstrumentation(tracing =>
-                        // Exclude health check requests from tracing
-                        tracing.Filter = context =>
-                            !context.Request.Path.StartsWithSegments(HealthEndpointPath)
-                            && !context.Request.Path.StartsWithSegments(AlivenessEndpointPath)
-                    )
-                    // Uncomment the following line to enable gRPC instrumentation (requires the OpenTelemetry.Instrumentation.GrpcNetClient package)
-                    //.AddGrpcClientInstrumentation()
-                    .AddHttpClientInstrumentation();
-            });
-
-        builder.AddOpenTelemetryExporters();
-
-        return builder;
-    }
-
-    private static TBuilder AddOpenTelemetryExporters<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
-    {
-        var useOtlpExporter = !string.IsNullOrWhiteSpace(builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"]);
-
-        if (useOtlpExporter)
-        {
-            builder.Services.AddOpenTelemetry().UseOtlpExporter();
+            return builder;
         }
 
+        if (EndpointSettings.All(setting => string.IsNullOrWhiteSpace(builder.Configuration[setting])))
+        {
+            throw new InvalidOperationException(
+                "Telemetry is turned on, but there is nowhere to send it. Set OTEL_EXPORTER_OTLP_ENDPOINT to your "
+                + "collector's address, or Telemetry__Enabled=false.");
+        }
+
+        // FreeHold's own messages, and errors nothing else dealt with.
+        builder.Logging.AddFilter<OpenTelemetryLoggerProvider>((category, level) =>
+            category?.StartsWith("FreeHold.", StringComparison.Ordinal) == true
+                ? level >= LogLevel.Information
+                : level >= LogLevel.Error);
+        builder.Logging.AddOpenTelemetry(logging =>
+        {
+            logging.IncludeFormattedMessage = false;
+            logging.IncludeScopes = false;
+            logging.ParseStateValues = true;
+            logging.AddProcessor(new LogFilter());
+        });
+
+        var telemetry = builder.Services.AddOpenTelemetry()
+            .WithMetrics(metrics => metrics
+                .AddMeter(FreeHoldSignals.Name)
+                .AddAspNetCoreInstrumentation()
+                .AddHttpClientInstrumentation()
+                .AddRuntimeInstrumentation()
+                .AddView(_ => new MetricStreamConfiguration { TagKeys = TelemetryAllowList.MetricTags })
+                // Samples kept beside a metric would carry the tags that were dropped from it.
+                .SetExemplarFilter(ExemplarFilterType.AlwaysOff))
+            .WithTracing(tracing => tracing
+                .AddSource(FreeHoldSignals.Name)
+                .AddAspNetCoreInstrumentation(options =>
+                    // Exclude health check requests from tracing
+                    options.Filter = context =>
+                        !context.Request.Path.StartsWithSegments(HealthEndpointPath)
+                        && !context.Request.Path.StartsWithSegments(AlivenessEndpointPath))
+                // The calls to the sign-in provider.
+                .AddHttpClientInstrumentation()
+                .AddProcessor(new SpanFilter()));
+
+        if (string.IsNullOrWhiteSpace(builder.Configuration["OTEL_SERVICE_NAME"]))
+        {
+            telemetry.ConfigureResource(resource => resource.AddService("freehold"));
+        }
+
+        telemetry.UseOtlpExporter();
         return builder;
     }
 

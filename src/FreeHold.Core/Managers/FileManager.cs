@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Globalization;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Engines;
+using FreeHold.Core.Telemetry;
 using Microsoft.Extensions.Logging;
 
 namespace FreeHold.Core.Managers;
@@ -29,6 +31,34 @@ public sealed class FileManager(
     private const int BinBatch = 100;
 
     public async Task<UploadResult> UploadAsync(UploadRequest request, CancellationToken cancellationToken = default)
+    {
+        var start = Stopwatch.GetTimestamp();
+        var outcome = "failed";
+        var bytes = 0L;
+        try
+        {
+            var result = await ReceiveAsync(request, cancellationToken);
+            outcome = result.Outcome.ToString();
+            bytes = result.Outcome switch
+            {
+                UploadOutcome.Created => request.Length - request.Offset,
+                UploadOutcome.Incomplete => result.OffsetBytes.GetValueOrDefault() - request.Offset,
+                _ => 0,
+            };
+            return result;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        finally
+        {
+            FreeHoldSignals.Upload(outcome, bytes, Stopwatch.GetElapsedTime(start));
+        }
+    }
+
+    private async Task<UploadResult> ReceiveAsync(UploadRequest request, CancellationToken cancellationToken)
     {
         string? folder = null;
         if (request.Folder is not null)

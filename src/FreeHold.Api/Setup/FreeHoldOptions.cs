@@ -18,6 +18,12 @@ public sealed class SignInOptions
     /// <summary>The client the mobile apps sign in as at the provider. The server tells it to them.</summary>
     [Required]
     public string ClientId { get; set; } = "";
+
+    /// <summary>
+    /// Accepts a provider reached over plain HTTP, as on a home network without a certificate. Tokens then cross that
+    /// network unprotected.
+    /// </summary>
+    public bool AllowHttp { get; set; }
 }
 
 public enum DatabaseProvider

@@ -22,7 +22,15 @@ The web app at `/app/`, where users see their own data and admins run the server
 - Stream file content. Never buffer a whole upload or download in memory.
 - Register services with dependency injection; bind configuration to validated options classes.
 - A package with a known vulnerability fails the build. Raise it to a patched version; do not silence the warning.
-- Log with `ILogger` and message templates, to stdout. No PII, tokens or keys in logs.
+- Log with `ILogger` and message templates, to stdout. No PII, tokens or keys in logs, and nothing a user stores, file and folder names included. Ids of users, files and records may be logged. Errors are written without their message, by every logger.
+
+## Telemetry
+
+- Off unless `Telemetry__Enabled` is true, and then no OpenTelemetry provider or exporter is registered.
+- Only what `FreeHold.ServiceDefaults/Telemetry/TelemetryAllowList.cs` names is sent. Before adding a field or a message placeholder, check that its values are numbers, one of a fixed set, a route template or an id, and add it to the collector's list in the hub (`run/collector.yaml`) too.
+- A user's id goes on traces and log messages, never on a metric.
+- FreeHold's own signals are in `FreeHold.Core/Telemetry/`. Accessors carry none: `AccessorProxy` stands in front of them while telemetry is on.
+- `TelemetryTests` sends marker values through the server and fails if one of them, or an unlisted field, comes out. Extend it with new signals.
 
 ## Layout
 
@@ -74,7 +82,7 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 - Start the server with Aspire (`src/FreeHold.AppHost`).
 - Add a container there with the first code that uses it, not before.
-- Metrics and traces are sent only when `OTEL_EXPORTER_OTLP_ENDPOINT` is set. Aspire sets it to its local dashboard.
+- Aspire turns telemetry on and sends it to its local dashboard.
 - Aspire starts Keycloak with the test realm in `dev/keycloak/`, and PostgreSQL from the image `freehold-postgres:local`. The database's data stays in the volume `freehold-dev-database`; remove that volume after changing the tables.
 - To connect a phone on the same network, set `FREEHOLD_LAN_ADDRESS` to this computer's IPv4 address when starting Aspire. The API (port 5191) and Keycloak (port 8081) then listen on that address instead of `localhost`, over plain HTTP, so use it only on a network you trust. A user who signs in at a different address counts as a different user, because the token's issuer changes.
 - The API description is at `/openapi/v1.json`, in development only.

@@ -62,6 +62,12 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddHostedService<BinCleanup>();
         builder.Services.AddHostedService<EncryptionWorker>();
 
+        // Last, as it stands in front of what is registered above.
+        if (builder.Configuration.GetValue<bool>(Microsoft.Extensions.Hosting.Extensions.TelemetryEnabledSetting))
+        {
+            builder.Services.AddFreeHoldTelemetry(database.Provider);
+        }
+
         return builder;
     }
 
@@ -110,7 +116,7 @@ public static class FreeHoldSetupExtensions
         {
             bearer.Authority = signIn.Authority;
             bearer.Audience = signIn.Audience;
-            bearer.RequireHttpsMetadata = !builder.Environment.IsDevelopment();
+            bearer.RequireHttpsMetadata = !signIn.AllowHttp && !builder.Environment.IsDevelopment();
 
             // Keep the standard claim names, such as "sub".
             bearer.MapInboundClaims = false;

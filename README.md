@@ -37,6 +37,22 @@ The container image also holds software from its base, [`mcr.microsoft.com/dotne
 
 The server runs in 512 MB. With less than it needs for many large contacts at once, requests wait their turn.
 
+## Telemetry
+
+Off by default, and then none of it is set up. To watch your server, run an [OpenTelemetry collector](https://opentelemetry.io/docs/collector/) of your own, and set `Telemetry__Enabled=true` and `OTEL_EXPORTER_OTLP_ENDPOINT` to its address. Nothing is ever sent to us or to anyone you did not name. With it on and no address, the server does not start.
+
+It sends:
+
+- Request times and failures, by route.
+- Uploads by outcome, their bytes and how long they took.
+- Sign-ins refused, by reason, and users turned away.
+- Database call times and failures, by operation and error code.
+- Disk space left, disk failures, and whether the database answers.
+- Background work: when it last worked, how long it took, and what failed.
+- The .NET runtime's metrics, and the server's own log messages and errors.
+
+Traces and log messages carry FreeHold's id for the user, and ids of files, so that a problem can be followed. Nothing you store is sent, and no name, email address, IP address, token, path or file name. Errors, also in the console and with telemetry off, are written without their message, which could quote such things.
+
 ## Upgrading
 
 The server never changes an existing database. A version that needs new tables does not start on an old one.
@@ -59,6 +75,7 @@ Set these as environment variables on the container.
 |---|---|---|
 | `Authentication__Authority` | Address of your OpenID Connect provider (HTTPS) | required |
 | `Authentication__Audience` | Audience that access tokens must be issued for | required |
+| `Authentication__AllowHttp` | Accept a provider over plain HTTP, such as on a home network with no certificate. Sign-in tokens then cross that network unprotected | `false` |
 | `Authentication__ClientId` | Client that the mobile apps sign in as at your provider. The server tells it to them | required |
 | `ConnectionStrings__FreeHold` | Database connection string. For SQLite, the database file, as `Data Source=` and a full path | SQLite: `freehold.db` in `Storage__RootPath` (`/data/freehold.db`). Others: required |
 | `Database__Provider` | `Sqlite`, `PostgreSql` or `SqlServer` | `Sqlite` |
@@ -75,6 +92,8 @@ Set these as environment variables on the container.
 | `Storage__DeletedRetentionDays` | Days a deleted file can still be restored | 30 |
 | `Storage__IncompleteUploadRetentionDays` | Days an interrupted upload can still be continued | 7 |
 | `Storage__MinFreeBytes` | Free disk space that uploads must leave | 1 GB |
+| `Telemetry__Enabled` | Send traces, metrics and logs to your collector. See Telemetry | `false` |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector's address, such as `http://collector:4317`. The other [standard variables](https://opentelemetry.io/docs/specs/otel/protocol/exporter/) apply too | required with telemetry on |
 
 With SQLite, the server creates the database file and its tables when the file is missing, so there is nothing to set up: give it the three `Authentication__` settings and a volume at `/data`, which holds the database and the files. A folder of this computer mounted there must be writable by user 1654. The server never changes an existing database.
 

@@ -33,6 +33,8 @@ var database = builder.AddContainer("database", "freehold-postgres", "local")
 
 builder.AddDotnetProject("api", "../FreeHold.Api/FreeHold.Api.csproj")
     .WithEndpoint("http", endpoint => endpoint.TargetHost = host)
+    // Sent to Aspire's own dashboard, on this computer.
+    .WithEnvironment("Telemetry__Enabled", "true")
     .WithEnvironment("Database__Provider", "PostgreSql")
     .WithEnvironment(
         "ConnectionStrings__FreeHold",

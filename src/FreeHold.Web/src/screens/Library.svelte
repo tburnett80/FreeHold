@@ -3,7 +3,9 @@
   import { SvelteSet } from 'svelte/reactivity';
   import { dropped, picked, type Chosen } from '../accessors/chosen.ts';
   import { group, isVideo, shown, type Item } from '../engines/library.ts';
-  import { canReceive, folderNameProblem, isWithin, join, lastPart, nameProblem, parentOf } from '../engines/naming.ts';
+  import {
+    canReceive, folderNameProblem, inLibrary, isWithin, join, lastPart, nameProblem, parentOf, topNameProblem,
+  } from '../engines/naming.ts';
   import type { Relocation } from '../managers/library.ts';
   import type { Account, LibraryFile, Listing } from '../models.ts';
   import type { App, Managers } from '../setup.ts';
@@ -13,11 +15,13 @@
   import Thumbnail from './Thumbnail.svelte';
   import Viewer from './Viewer.svelte';
 
-  let { app, managers, folder, account, bin, busy, run, report, upload }: {
+  let { app, managers, folder, account, root, bin, busy, run, report, upload }: {
     app: App;
     managers: Managers;
     folder: string;
     account: Account;
+    /** "My files", the top: contacts, calendar and the Library, then the user's own folders and loose files. */
+    root: boolean;
     bin: boolean;
     busy: boolean;
     run: (doing: string, action: () => Promise<void>) => Promise<void>;
@@ -39,11 +43,15 @@
   // Files that have been given a small picture since they were drawn.
   const previews = new SvelteSet<string>();
 
-  const items = $derived(group(listing.files));
+  // The top of the Library shows only the folders photo backup makes, and "My files" the rest. Neither needs anything of the server.
+  const top = $derived(!bin && !root && folder === '');
+  const folders = $derived(listing.folders.filter((each) => folder !== '' || inLibrary(each) !== root));
+  const items = $derived(group(top ? [] : listing.files));
   const selected = $derived(items.filter((item) => selection.has(item.id)));
   const chosen = $derived(selected.flatMap((item) => item.files));
   const current = $derived(items.findIndex((item) => item.id === open));
   const path = $derived(folder ? folder.split('/').map((_, i, parts) => parts.slice(0, i + 1).join('/')) : []);
+  const library = $derived(!root && (folder === '' || inLibrary(folder)));
 
   async function load(): Promise<void> {
     loading = true;
@@ -195,7 +203,7 @@
   async function newFolder(): Promise<void> {
     const name = prompt('Name of the new folder');
     if (name === null) return;
-    const problem = folderNameProblem(name);
+    const problem = folderNameProblem(name) ?? (folder ? null : topNameProblem(name));
     if (problem) return report(new Error(problem));
     if (listing.folders.some((path) => lastPart(path).toLowerCase() === name.toLowerCase())) {
       return report(new Error('A folder with that name is already there.'));
@@ -244,7 +252,7 @@
       title,
       pick: {
         label: 'To', value: start,
-        options: [{ value: '', label: 'Library' }, ...folders.map((path) => ({ value: path, label: path }))],
+        options: [{ value: '', label: 'My files' }, ...folders.map((path) => ({ value: path, label: path }))],
       },
       buttons: [{ value: 'move', label: 'Move', kind: 'primary' }],
     });
@@ -285,7 +293,7 @@
       if (button === 'rename') {
         const name = prompt('New name', lastPart(path));
         if (name === null || name === lastPart(path)) return;
-        const problem = folderNameProblem(name);
+        const problem = folderNameProblem(name) ?? (parentOf(path) ? null : topNameProblem(name));
         if (problem) return report(new Error(problem));
         await moving(path, join(parentOf(path), name));
       } else if (button === 'move') {
@@ -346,8 +354,12 @@
 
 {#if !bin}
   <nav class="path" aria-label="Folder">
-    <a href={folderLink('')} aria-current={folder ? undefined : 'page'} draggable="false"
-      class={{ target: target === '' }} {@attach receives('')}>Library</a>
+    <a href="#files" aria-current={root ? 'page' : undefined} draggable="false"
+      class={{ target: target === '' }} {@attach receives('')}>My files</a>
+    {#if library}
+      <span aria-hidden="true">›</span>
+      <a href={folderLink('')} aria-current={folder ? undefined : 'page'} draggable="false">Library</a>
+    {/if}
     {#each path as part (part)}
       <span aria-hidden="true">›</span>
       <a href={folderLink(part)} aria-current={part === folder ? 'page' : undefined} draggable="false"
@@ -362,7 +374,7 @@
       Reading your files: {listing.reading.done.toLocaleString()} of {listing.reading.total.toLocaleString()}…
     {:else if loading}
       Loading…
-    {:else if items.length || !listing.folders.length}
+    {:else if items.length || (!root && !folders.length)}
       {many(items.length, 'item')}
     {/if}
   </span>
@@ -376,7 +388,7 @@
         Upload folder
         <input class="hidden" type="file" webkitdirectory disabled={busy} onchange={(event) => choose(event.currentTarget)}>
       </label>
-      <button disabled={busy} onclick={newFolder}>New folder</button>
+      {#if !top}<button disabled={busy} onclick={newFolder}>New folder</button>{/if}
     {/if}
     {#if items.length}<button onclick={selectAll}>Select all</button>{/if}
     {#if bin && items.length}<button class="danger" disabled={busy} onclick={empty}>Erase all</button>{/if}
@@ -402,9 +414,14 @@
   </div>
 {/if}
 
-{#if !bin && (listing.folders.length || !folder)}
+{#if !bin && (root || folders.length)}
   <ul class="folders">
-    {#each listing.folders as name (name)}
+    {#if root}
+      <li><a href="#contacts"><FolderIcon /><span class="name">Contacts</span></a></li>
+      <li><a href="#events"><FolderIcon /><span class="name">Calendar</span></a></li>
+      <li><a href={folderLink('')}><FolderIcon /><span class="name">Library</span></a></li>
+    {/if}
+    {#each folders as name (name)}
       <li class={['folder', { target: target === name }]} draggable={!busy} {@attach receives(name)}
         ondragstart={(event) => lift(event, { folder: name })} ondragend={release}>
         <a href={folderLink(name)} title={folderName(name)} draggable="false">
@@ -414,18 +431,14 @@
         <button disabled={busy} aria-label="Rename, move or delete {folderName(name)}" onclick={() => folderActions(name)}>⋯</button>
       </li>
     {/each}
-    {#if !folder}
-      <li><a href="#contacts"><FolderIcon /><span class="name">Contacts</span></a></li>
-      <li><a href="#events"><FolderIcon /><span class="name">Calendar</span></a></li>
-    {/if}
   </ul>
 {/if}
 
 {#if remaining && busy}<p class="muted" role="status">{many(remaining, 'file')} left to move…</p>{/if}
-{#if dragging}<p class="drop" role="status">Drop to upload to {folder ? folderName(folder) : 'Library'}</p>{/if}
+{#if dragging}<p class="drop" role="status">Drop to upload to {folder ? folderName(folder) : 'My files'}</p>{/if}
 
-{#if !loading && !items.length && !listing.folders.length}
-  <p class="muted">{bin ? 'Nothing has been deleted.' : folder ? 'This folder is empty.' : 'No files are backed up yet.'}</p>
+{#if !root && !loading && !items.length && !folders.length}
+  <p class="muted">{bin ? 'Nothing has been deleted.' : folder ? 'This folder is empty.' : 'No photos are backed up yet.'}</p>
 {/if}
 
 <ul class="grid">
@@ -472,9 +485,6 @@
 <style>
   .bar { margin-bottom: 0.75rem; }
   .selection { position: sticky; top: 0; z-index: 2; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 0.5rem 0.75rem; margin-bottom: 0.75rem; }
-  .path { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.5rem; font-size: 1.15rem; }
-  .path a { color: var(--muted); text-decoration: none; }
-  .path a[aria-current] { color: var(--text); font-weight: 600; }
   /* Every folder has a tile of the same size, whatever its name. */
   .folders { display: flex; flex-wrap: wrap; gap: 0.5rem; list-style: none; margin: 0 0 0.75rem; padding: 0; }
   .folders li { width: 8rem; height: 7rem; aspect-ratio: auto; }
