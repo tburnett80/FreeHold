@@ -465,30 +465,15 @@ public sealed class AccountAndAdminTests : IDisposable
     }
 
     [TestMethod]
-    public async Task AdminPage_IsServedWithoutSignIn_AndOnlyTalksToTheProvider()
+    public async Task AdminSignInDetails_WithoutSignIn_NameTheAdminClient()
     {
-        var server = Server(("Admin:ClientId", "freehold-admin"));
+        var server = Server(("Admin:ClientId", "freehold-admin"), ("Web:ClientId", "freehold-web"));
         using var client = server.CreateClient();
 
-        using var page = await client.GetAsync("/admin/", Token);
         var signIn = await JsonAsync(await client.GetAsync("/api/v1/admin/sign-in", Token));
 
-        Assert.AreEqual(HttpStatusCode.OK, page.StatusCode);
-        Assert.Contains("cannot download their files", await client.GetStringAsync("/admin/admin.js", Token));
-        Assert.Contains("FreeHold admin", await page.Content.ReadAsStringAsync(Token));
-        Assert.Contains(
-            "connect-src 'self' https://issuer.test;",
-            page.Headers.GetValues("Content-Security-Policy").Single());
         Assert.AreEqual(TestServer.Issuer, signIn.GetProperty("authority").GetString());
         Assert.AreEqual("freehold-admin", signIn.GetProperty("clientId").GetString());
-        Assert.Contains("href=\"../favicon.ico\"", await page.Content.ReadAsStringAsync(Token));
-        using var icon = await client.GetAsync("/favicon.ico", Token);
-        Assert.AreEqual(HttpStatusCode.OK, icon.StatusCode);
-        Assert.AreEqual("image/x-icon", icon.Content.Headers.ContentType?.MediaType);
-        foreach (var file in new[] { "admin.js", "admin.css", "theme.js", "sha256.js" })
-        {
-            await AssertStatusAsync(HttpStatusCode.OK, client.GetAsync($"/admin/{file}", Token));
-        }
     }
 
     [TestMethod]

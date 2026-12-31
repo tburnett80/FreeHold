@@ -63,7 +63,7 @@ Android may support more than iPhone. Each app supports what its platform permit
 
 ## Web app
 
-- **R32.** The server has a web app where users view, download, delete and recover their photos, videos and files, and view their contacts and calendar entries. Files are shown one folder at a time. Uploading from it comes later. It is separate from the admin interface.
+- **R32.** The server has a web app where users view, upload, download, delete and recover their photos, videos and files, view their contacts and calendar entries, and replace a contact with a changed file. Files are shown one folder at a time. Users make folders, and rename and move files and folders, as in a file system. A name already taken is asked about: replace, which moves the old one to Recently deleted, or keep both, numbered. Calendar entries are a backup and are not edited there. The admin interface (R27) is a page of it, shown to admins.
 - **R33.** The web app decrypts in the browser with the user's private key, which is never sent to the server. A reload keeps the key; closing the tab or signing out drops it.
 
 ## Encryption and keys

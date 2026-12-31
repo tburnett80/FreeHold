@@ -98,6 +98,22 @@ public interface IFileContentAccessor
     Task<byte[]?> ReadInfoAsync(string path, CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Gives content a second place in the library and leaves the first. A second name for the same data is used
+    /// where the file system can, so nothing is copied. A name that is taken gets a number. An encrypted file's
+    /// details file is not brought along.
+    /// </summary>
+    /// <returns>The new path.</returns>
+    /// <exception cref="FolderUnavailableException">A file or link has the folder's place.</exception>
+    /// <exception cref="StorageFullException">There is no room for a copy.</exception>
+    Task<string> LinkAsync(
+        Guid storageKey,
+        string path,
+        string folder,
+        string fileName,
+        bool chosen = false,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Removes an old copy of content, its details file, and the folders that leaves empty. Does nothing if there is
     /// none. Unlike <see cref="EraseAsync"/> it remembers nothing.
     /// </summary>

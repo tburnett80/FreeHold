@@ -1,3 +1,6 @@
+import { sourceOf } from '../src/engines/about.ts';
+import { canReceive } from '../src/engines/naming.ts';
+import { asText, audioType, viewOf } from '../src/engines/view.ts';
 import { armor, Encrypter } from 'age-encryption';
 import { describe, expect, it } from 'vitest';
 import {
@@ -268,5 +271,83 @@ describe('contacts and events', () => {
     expect(label('eventId')).toBe('Event ID');
     expect(label('url')).toBe('URL');
     expect(fields(null)).toEqual([]);
+  });
+});
+
+describe('view', () => {
+  it.each([
+    ['a.jpg', 'image/jpeg', 'picture'],
+    ['a.mov', 'video/quicktime', 'video'],
+    ['a.ts', 'video/mp2t', 'video'],
+    ['a.ts', 'application/octet-stream', 'text'],
+    ['a.mp3', 'audio/mpeg', 'audio'],
+    ['a.flac', 'application/octet-stream', 'audio'],
+    ['a.pdf', 'application/pdf', 'pdf'],
+    ['a', 'application/pdf', 'pdf'],
+    ['a.txt', 'text/plain', 'text'],
+    ['a.json', 'application/json', 'text'],
+    ['a.csv', 'text/csv', 'text'],
+    ['a.swift', 'application/octet-stream', 'text'],
+    ['a.html', 'text/html', 'text'],
+    ['a.svg', 'image/svg+xml', 'text'],
+    ['a', 'image/svg+xml', 'text'],
+    ['a.vcf', 'text/vcard', 'text'],
+    ['a.rtf', 'text/rtf', null],
+    ['a.docx', 'application/octet-stream', null],
+    ['a.ods', 'application/vnd.oasis.opendocument.spreadsheet', null],
+    ['a.zip', 'application/zip', null],
+  ])('viewOf_%s_%s_Is%s', (name, contentType, view) => {
+    expect(viewOf({ name, contentType })).toBe(view);
+  });
+
+  it.each([
+    ['a.m4a', 'audio/x-m4a', 'audio/x-m4a'],
+    ['a.opus', 'application/octet-stream', 'audio/ogg'],
+    ['a.mid', 'text/html', 'audio/mpeg'],
+  ])('audioType_%s_%s_IsAlwaysAudio', (name, contentType, type) => {
+    expect(audioType({ name, contentType })).toBe(type);
+  });
+
+  it('asText_Utf16_IsRead', () => {
+    expect(asText(new Uint8Array([0xff, 0xfe, 0x68, 0, 0x69, 0]), false)).toBe('hi');
+    expect(asText(new Uint8Array([0xfe, 0xff, 0, 0x68, 0, 0x69]), false)).toBe('hi');
+  });
+
+  it('asText_CutInACharacter_LeavesItOut', () => {
+    expect(asText(new Uint8Array([0x61, 0xc3]), true)).toBe('a');
+  });
+
+  it('asText_Binary_IsNull', () => {
+    expect(asText(new Uint8Array([0x50, 0x4b, 0, 1]), false)).toBeNull();
+  });
+});
+
+describe('canReceive', () => {
+  it.each([
+    ['b', null, 'a', true],
+    ['', null, 'a', true],
+    ['a', null, 'a', false],
+    ['b', 'a/x', 'a', true],
+    ['', 'a/x', 'a', true],
+    ['a', 'a/x', 'a', false],
+    ['', 'x', '', false],
+    ['x', 'x', '', false],
+    ['x/y', 'x', '', false],
+    ['xy', 'x', '', true],
+  ])('canReceive_%s_Dragging%s_In%s_Is%s', (target, dragged, current, can) => {
+    expect(canReceive(target, dragged, current)).toBe(can);
+  });
+});
+
+describe('sourceOf', () => {
+  const repository = 'https://example.test/freehold';
+
+  it.each([
+    ['1.2.3', `${repository}/tree/v1.2.3`, 'Source code (version 1.2.3)'],
+    ['1.2.3-pr.5', repository, 'Source code (version 1.2.3-pr.5)'],
+    ['0.0.0', repository, 'Source code (version 0.0.0)'],
+    ['', repository, 'Source code'],
+  ])('sourceOf_%s_LinksTo%s', (version, url, label) => {
+    expect(sourceOf(version, repository)).toEqual({ url, label });
   });
 });

@@ -23,6 +23,7 @@ public sealed class EncryptionManager(
     IAgeEngine age,
     ILibraryPathEngine paths,
     IReplacedCopyEngine replaced,
+    IFolderAccessor folders,
     EncryptionProblems problems,
     ILogger<EncryptionManager> logger) : IEncryptionManager
 {
@@ -42,7 +43,7 @@ public sealed class EncryptionManager(
             return new EncryptionStatus("off", null, 0, 0, 0, null, []);
         }
 
-        var (files, thumbs, recordCount) = await CountAsync(account, cancellationToken);
+        var (files, thumbs, recordCount, folderCount) = await CountAsync(account, cancellationToken);
         return new EncryptionStatus(
             account.Encryption.ToString().ToLowerInvariant(),
             account.PreviousKey,
@@ -50,7 +51,8 @@ public sealed class EncryptionManager(
             thumbs,
             recordCount,
             problems.Error(account.Id),
-            await StillFailedAsync(account, cancellationToken));
+            await StillFailedAsync(account, cancellationToken),
+            folderCount);
     }
 
     public async Task SetContentTagsAsync(
@@ -83,6 +85,9 @@ public sealed class EncryptionManager(
                     // What is still arriving was not encrypted.
                     await contents.DiscardUploadsAsync(account.Id, cancellationToken);
                 }
+
+                // Folder names are few and short, so they are encrypted at once.
+                await SealFoldersAsync(account.Id, publicKey, cancellationToken);
 
                 var now = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
                 return new EncryptionResult(
@@ -182,7 +187,10 @@ public sealed class EncryptionManager(
     }
 
     public async Task<EncryptionResult> StartReplacementAsync(
-        UserIdentity user, string publicKey, CancellationToken cancellationToken = default)
+        UserIdentity user,
+        string publicKey,
+        bool movesFolders = false,
+        CancellationToken cancellationToken = default)
     {
         var account = await users.GetOrCreateAsync(user.Issuer, user.Subject, cancellationToken);
         if (account.Encryption == EncryptionState.Replacing && account.PublicKey == publicKey)
@@ -205,7 +213,13 @@ public sealed class EncryptionManager(
             return new EncryptionResult(EncryptionOutcome.Done);
         }
 
-        var any = (await ItemsAsync(account.Id, cancellationToken)).Any(item => item.Key == current);
+        var items = await ItemsAsync(account.Id, cancellationToken);
+        if (!movesFolders && items.Any(item => item.Folder is not null && item.Key == current))
+        {
+            return new EncryptionResult(EncryptionOutcome.AppUpdateNeeded);
+        }
+
+        var any = items.Any(item => item.Key == current);
         if (!await users.SetEncryptionAsync(
             account.Id,
             EncryptionState.On,
@@ -261,10 +275,11 @@ public sealed class EncryptionManager(
         var thumbs = new List<ThumbnailHeader>();
         var found = new List<RecordHeader>();
         var kept = new List<VersionHeader>();
+        var sealedFolders = new List<FolderHeader>();
         var old = account.PreviousKey;
         var next = await PageAsync(account.Id, after, limit, item => item.Key == old, cancellationToken, async item =>
         {
-            var listed = files.Count + thumbs.Count + found.Count + kept.Count;
+            var listed = files.Count + thumbs.Count + found.Count + kept.Count + sealedFolders.Count;
             try
             {
                 await ListItemAsync(item);
@@ -274,14 +289,14 @@ public sealed class EncryptionManager(
                 logger.LogError("An item to be rewritten for a new key could not be read.");
             }
 
-            if (files.Count + thumbs.Count + found.Count + kept.Count == listed)
+            if (files.Count + thumbs.Count + found.Count + kept.Count + sealedFolders.Count == listed)
             {
                 var (type, id, kind) = Describe(item);
                 problems.Fail(account.Id, new FailedItem(type, id, kind, "missing"));
             }
         });
 
-        return new ReplacementPage(files, thumbs, found, kept, next);
+        return new ReplacementPage(files, thumbs, found, kept, next, sealedFolders);
 
         async Task ListItemAsync(Item item)
         {
@@ -320,6 +335,9 @@ public sealed class EncryptionManager(
                             record.DeletedAt is null ? null : record.DeleteCode));
                     }
 
+                    break;
+                case { Folder: { Info: { } info } folder }:
+                    sealedFolders.Add(new FolderHeader(folder.Id, info, Hex(SHA256.HashData(info))));
                     break;
                 case { Version: { } version }:
                     if (await recordContents.ReadAsync(
@@ -453,10 +471,31 @@ public sealed class EncryptionManager(
             }
         }
 
+        var stored = headers.Folders is { Count: > 0 }
+            ? await folders.ListAsync(account.Id, cancellationToken)
+            : [];
+        foreach (var item in headers.Folders ?? [])
+        {
+            var folder = stored.FirstOrDefault(f => f.Id == item.Id);
+            if (folder is not { Info: { } info }
+                || folder.Key != old
+                || Hex(SHA256.HashData(info)) != item.Sha256
+                || HeaderOf(item.Info) is null)
+            {
+                skipped.Add(new SkippedItem("folder", item.Id));
+                continue;
+            }
+
+            await KeepAsync(
+                account.Id, $"folder-{item.Id:N}", new PreviousCopy([], null, null, info), cancellationToken);
+            await folders.SaveAsync(
+                account.Id, folder with { Key = headers.Key, Info = item.Info }, cancellationToken);
+        }
+
         await replaced.RemoveAllAsync(account.Id, cancellationToken);
         await FinishReplacementAsync(account, cancellationToken);
-        var (filesLeft, thumbnailsLeft, recordsLeft) = await CountAsync(account, cancellationToken);
-        return new ReplacementProgress(filesLeft, thumbnailsLeft, recordsLeft, skipped);
+        var (filesLeft, thumbnailsLeft, recordsLeft, foldersLeft) = await CountAsync(account, cancellationToken);
+        return new ReplacementProgress(filesLeft, thumbnailsLeft, recordsLeft, skipped, foldersLeft);
     }
 
     public async Task<OtherKeyItems> ListOtherKeyItemsAsync(
@@ -465,7 +504,7 @@ public sealed class EncryptionManager(
         var account = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
         if (account?.PublicKey is not { } current)
         {
-            return new OtherKeyItems([], [], []);
+            return new OtherKeyItems([], [], [], []);
         }
 
         var others = (await ItemsAsync(account.Id, cancellationToken))
@@ -479,7 +518,9 @@ public sealed class EncryptionManager(
                 .Select(i => new OtherKeyRecord(i.Record!.Kind, i.Record.Id, i.Key!))],
             [.. others.Where(i => i.Version is not null)
                 .Select(i => new OtherKeyVersion(
-                    i.Version!.EntryId, i.Version.Kind, i.Version.RecordId, i.Key!))]);
+                    i.Version!.EntryId, i.Version.Kind, i.Version.RecordId, i.Key!))],
+            [.. others.Where(i => i.Folder is not null)
+                .Select(i => new OtherKeyFolder(i.Folder!.Id, i.Key!))]);
     }
 
     public async Task ProcessPendingAsync(CancellationToken cancellationToken = default)
@@ -501,6 +542,10 @@ public sealed class EncryptionManager(
                         break;
                     case EncryptionState.Cancelling:
                         await CancelAsync(account, cancellationToken);
+                        break;
+                    case EncryptionState.On when account.PublicKey is { } key:
+                        // Should the server have stopped while encryption was turned on.
+                        await SealFoldersAsync(account.Id, key, cancellationToken);
                         break;
                 }
             }
@@ -526,6 +571,8 @@ public sealed class EncryptionManager(
                 .Select(r => new Item($"2-{r.Kind}-{r.Id:N}", r.EncryptionKey, Record: r)),
             .. (await records.ListVersionsAsync(userId, cancellationToken)).Where(v => v.ErasedAt is null)
                 .Select(v => new Item($"3-{v.EntryId:N}", v.EncryptionKey, Version: v)),
+            .. (await folders.ListAsync(userId, cancellationToken))
+                .Select(f => new Item($"4-{f.Id:N}", f.Key, Folder: f)),
         ];
         return items;
     }
@@ -573,6 +620,7 @@ public sealed class EncryptionManager(
         { IsThumbnail: true } => ("thumbnail", item.File!.PublicId, null),
         { File: { } file } => ("file", file.PublicId, null),
         { Record: { } record } => ("record", record.Id, record.Kind),
+        { Folder: { } folder } => ("folder", folder.Id, null),
         _ => ("replaced", item.Version!.EntryId, item.Version.Kind),
     };
 
@@ -585,7 +633,7 @@ public sealed class EncryptionManager(
         _ => false,
     };
 
-    private async Task<(long Files, long Thumbnails, long Records)> CountAsync(
+    private async Task<(long Files, long Thumbnails, long Records, long Folders)> CountAsync(
         UserRecord account, CancellationToken cancellationToken)
     {
         // The account may have moved on since it was read.
@@ -599,14 +647,30 @@ public sealed class EncryptionManager(
         };
         if (waiting is null)
         {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
 
         var items = (await ItemsAsync(account.Id, cancellationToken)).Where(waiting).ToList();
         return (
             items.Count(i => i.File is not null && !i.IsThumbnail),
             items.Count(i => i.IsThumbnail),
-            items.Count(i => i.Record is not null || i.Version is not null));
+            items.Count(i => i.Record is not null || i.Version is not null),
+            items.Count(i => i.Folder is not null));
+    }
+
+    private async Task SealFoldersAsync(long userId, string key, CancellationToken cancellationToken)
+    {
+        foreach (var folder in await folders.ListAsync(userId, cancellationToken))
+        {
+            if (folder is { Key: null, Path: { } path })
+            {
+                var details = JsonSerializer.SerializeToUtf8Bytes(new { path }, Json);
+                await folders.SaveAsync(
+                    userId,
+                    new FolderEntry(folder.Id, Key: key, Info: await EncryptAsync(details, key, cancellationToken)),
+                    cancellationToken);
+            }
+        }
     }
 
     private async Task FinishSigningAsync(UserRecord account, CancellationToken cancellationToken)
@@ -647,6 +711,8 @@ public sealed class EncryptionManager(
 
             await index.ScrubErasedAsync(account.Id, cancellationToken);
 
+            await SealFoldersAsync(account.Id, key, cancellationToken);
+
             var remaining = false;
             foreach (var item in (await ItemsAsync(account.Id, cancellationToken)).Where(i => i.Key is null))
             {
@@ -670,6 +736,9 @@ public sealed class EncryptionManager(
                             break;
                         case { Record: { } record }:
                             await ConvertRecordAsync(account.Id, record, key, cancellationToken);
+                            break;
+                        case { Folder: not null }:
+                            // Sealed above. One that appeared since is taken on the next pass.
                             break;
                         default:
                             await ConvertVersionAsync(account.Id, item.Version!, key, cancellationToken);
@@ -887,6 +956,15 @@ public sealed class EncryptionManager(
                         break;
                     case { File: { } file }:
                         await CancelFileAsync(userId, file.PublicId, old, cancellationToken);
+                        break;
+                    case { Folder: { } folder }:
+                        if (await KeptAsync(userId, $"folder-{folder.Id:N}", cancellationToken)
+                            is { Info: { } names })
+                        {
+                            await folders.SaveAsync(
+                                userId, folder with { Key = old, Info = names }, cancellationToken);
+                        }
+
                         break;
                     case { Record: { } record }:
                         if (await KeptAsync(userId, $"p-{Hex(record.PayloadSha256)}", cancellationToken) is { } before
@@ -1186,5 +1264,6 @@ public sealed class EncryptionManager(
         FileRecord? File = null,
         bool IsThumbnail = false,
         RecordRow? Record = null,
-        RecordVersionRow? Version = null);
+        RecordVersionRow? Version = null,
+        FolderEntry? Folder = null);
 }

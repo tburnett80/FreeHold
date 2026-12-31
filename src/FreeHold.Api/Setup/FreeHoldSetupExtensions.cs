@@ -51,6 +51,7 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddScoped<ILimitEngine, LimitEngine>();
         builder.Services.AddScoped<IFileManager, FileManager>();
         builder.Services.AddScoped<ISyncManager, SyncManager>();
+        builder.Services.AddScoped<IFolderManager, FolderManager>();
         builder.Services.AddScoped<IThumbnailManager, ThumbnailManager>();
         builder.Services.AddScoped<IReplacedCopyEngine, ReplacedCopyEngine>();
         builder.Services.AddScoped<IEncryptionManager, EncryptionManager>();
@@ -159,8 +160,7 @@ public static class FreeHoldSetupExtensions
                 admin.Authority, string.IsNullOrWhiteSpace(web.ClientId) ? admin.ClientId : web.ClientId);
         });
 
-    // The admin page and the web app hold no data. They sign in from the browser and ask the API, which checks every
-    // request.
+    // The web app holds no data. It signs in from the browser and asks the API, which checks every request.
     private static void UsePages(this WebApplication app)
     {
         var authority = app.Services.GetRequiredService<AdminSignInDetails>().Authority;
@@ -176,7 +176,17 @@ public static class FreeHoldSetupExtensions
                 return;
             }
 
-            if (path.StartsWithSegments("/admin") || path.StartsWithSegments("/app"))
+            // The Admin page is part of the web app. Its old address stays, as sign-in providers return to it; the query
+            // carries their answer. Relative, so without a slash at the end it starts one level higher.
+            if ((path == "/admin" || path == "/admin/")
+                && (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)))
+            {
+                var up = path == "/admin/" ? "../" : string.Empty;
+                context.Response.Redirect($"{up}app/{context.Request.QueryString}#admin");
+                return;
+            }
+
+            if (path.StartsWithSegments("/app"))
             {
                 var sources = await ProviderOriginsAsync(authority, bearer, context.RequestAborted);
                 var headers = context.Response.Headers;
@@ -201,10 +211,8 @@ public static class FreeHoldSetupExtensions
         }
 
         // Pictures and videos are decrypted in the browser, so they are shown from addresses the page makes.
-        var media = path.StartsWithSegments("/app")
-            ? " img-src 'self' blob: data:; media-src 'self' blob:;"
-            : "";
-        return $"default-src 'self'; connect-src 'self' {providerSources};{media} frame-ancestors 'none'; base-uri 'none'";
+        return $"default-src 'self'; connect-src 'self' {providerSources}; img-src 'self' blob: data:; "
+            + "media-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'";
     }
 
     // The page reads the provider's description at the issuer, then asks for tokens wherever that says, which for
@@ -243,6 +251,7 @@ public static class FreeHoldSetupExtensions
         services.AddSingleton<IThumbnailAccessor, DiskThumbnailAccessor>();
         services.AddSingleton<IRecordContentAccessor, DiskRecordContentAccessor>();
         services.AddSingleton<IPreviousCopyAccessor, DiskPreviousCopyAccessor>();
+        services.AddSingleton<IFolderAccessor, DiskFolderAccessor>();
     }
 
     // The server only uses the database; its tables are created separately. SQLite is the exception (see

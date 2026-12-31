@@ -26,6 +26,14 @@ export interface FilePage {
   next: string | null;
 }
 
+/** A folder the user made, which stays while empty. */
+export interface ServerFolder {
+  id: string;
+  path: string | null;
+  key: string | null;
+  info: string | null;
+}
+
 /** What is in one place: the folders in it, as whole paths, and the files directly in it. */
 export interface Listing {
   folders: string[];
@@ -72,6 +80,8 @@ export interface LibraryFile {
 
 export interface Account {
   status: 'approved' | 'pending' | 'declined' | 'removed';
+  /** Named in the server's settings. The server checks every admin call; this only says what to show. */
+  isAdmin: boolean;
   usedBytes: number;
   limitBytes: number | null;
   deletedRetentionDays: number;
@@ -117,3 +127,38 @@ export interface ByteSource {
   /** The bytes from start to end, end included. Without a range, the whole file, checked. */
   read(range?: { start: number; end: number }): ReadableStream<Uint8Array>;
 }
+
+/** What an admin sets: null for the default, -1 for no limit. */
+export interface Limits {
+  storageLimitBytes: number | null;
+  fileLimitBytes: number | null;
+}
+
+export interface AdminUser extends Limits {
+  id: string;
+  name: string | null;
+  email: string | null;
+  status: 'approved' | 'pending' | 'declined' | 'removed';
+  isAdmin: boolean;
+  encrypted: boolean;
+  files: number;
+  usedBytes: number;
+  eraseAt: string | null;
+}
+
+export interface ServerOverview extends Limits {
+  version: string;
+  diskTotalBytes: number;
+  diskFreeBytes: number;
+  diskFull: boolean;
+  files: number;
+  usedBytes: number;
+  users: number;
+  pendingUsers: number;
+  usersAtLimit: number;
+  /** What an admin has set for everyone, which may differ from what is in effect. */
+  setLimits: Limits;
+  removedRetentionDays: number;
+}
+
+export type AdminAction = 'approve' | 'decline' | 'remove';

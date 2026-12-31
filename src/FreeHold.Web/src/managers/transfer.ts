@@ -1,14 +1,16 @@
 // Getting files' content: decrypted as it arrives, checked, and shown, played or saved.
 import { downloadZip } from 'client-zip';
 import { sha256 } from '@noble/hashes/sha2.js';
-import type { Opened, OutputAccessor } from '../accessors/output.ts';
+import { gather, type Opened, type OutputAccessor } from '../accessors/output.ts';
 import type { PictureAccessor } from '../accessors/pictures.ts';
 import type { ServerAccessor } from '../accessors/server.ts';
 import { chunkCount, chunkStream, openHeader, plainSize, SEALED_CHUNK, CHUNK, type Payload } from '../engines/age.ts';
 import { entries, split, type Entry } from '../engines/archive.ts';
 import { collect, concat, toHex } from '../engines/bytes.ts';
 import { isHeic } from '../engines/library.ts';
+import { saveThumbnail } from '../engines/thumbnail.ts';
 import { contentTag, type Vault } from '../engines/vault.ts';
+import { asText, audioType, TEXT_BYTES } from '../engines/view.ts';
 import type { ByteSource, LibraryFile } from '../models.ts';
 
 export interface TransferManager {
@@ -16,9 +18,27 @@ export interface TransferManager {
   picture(file: LibraryFile): Promise<Opened>;
   /** An address to play a video from. */
   video(file: LibraryFile): Promise<Opened>;
+  /** An address to play audio from. */
+  audio(file: LibraryFile): Promise<Opened>;
+  /** An address of a PDF, for the browser's own viewer. A PDF with no small picture is given one. */
+  pdf(file: LibraryFile): Promise<Pdf>;
+  /** A file's text, or the start of a long one. */
+  text(file: LibraryFile): Promise<Text>;
   save(file: LibraryFile): Promise<void>;
   /** Saves several as a zip, or as a few when they are too large to gather at once. */
   saveZip(files: LibraryFile[], name: string): Promise<void>;
+}
+
+export interface Pdf extends Opened {
+  /** The small picture that was made and saved, or null when none was. */
+  preview: Promise<Uint8Array<ArrayBuffer> | null>;
+}
+
+export interface Text {
+  /** Null when the file does not hold text. */
+  text: string | null;
+  /** Whether the file goes on after what is given. */
+  cut: boolean;
 }
 
 /** Enough to hold any header this app or the age tool writes for one key. */
@@ -48,6 +68,38 @@ export class DefaultTransferManager implements TransferManager {
 
   async video(file: LibraryFile): Promise<Opened> {
     return this.output.open(await this.source(file));
+  }
+
+  async audio(file: LibraryFile): Promise<Opened> {
+    return this.output.open({ ...await this.source(file), contentType: audioType(file) });
+  }
+
+  async pdf(file: LibraryFile): Promise<Pdf> {
+    // Never the type the file came with: a page at this address is the app's own, so it must only ever be a PDF.
+    const content = await gather(this.whole(file), 'application/pdf');
+    const url = URL.createObjectURL(content);
+    const preview = file.hasThumbnail ? Promise.resolve(null) : this.preview(file.id, content);
+    return { url, preview, close: () => URL.revokeObjectURL(url) };
+  }
+
+  private async preview(id: string, content: Blob): Promise<Uint8Array<ArrayBuffer> | null> {
+    const picture = await this.pictures.thumbnail(content, 'application/pdf');
+    if (!picture) return null;
+    try {
+      await saveThumbnail(this.server, this.vault, id, picture);
+      return picture;
+    } catch {
+      // The PDF still opens. It is tried again the next time.
+      return null;
+    }
+  }
+
+  async text(file: LibraryFile): Promise<Text> {
+    const source = await this.source(file);
+    const cut = source.size > TEXT_BYTES;
+    // A whole file is checked against what was backed up. The start of a long one cannot be.
+    const bytes = await collect(cut ? source.read({ start: 0, end: TEXT_BYTES - 1 }) : this.whole(file));
+    return { text: asText(bytes, cut), cut };
   }
 
   save(file: LibraryFile): Promise<void> {

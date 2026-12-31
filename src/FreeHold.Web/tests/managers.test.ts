@@ -1,3 +1,4 @@
+import { TEXT_BYTES } from '../src/engines/view.ts';
 import { describe, expect, it, vi } from 'vitest';
 import type { KeyStoreAccessor } from '../src/accessors/keyStore.ts';
 import type { OutputAccessor } from '../src/accessors/output.ts';
@@ -16,7 +17,7 @@ import { encryptedFile, newIdentity, pattern, record, serverFile } from './helpe
 const page = (files: ServerChange[], liveCount: number, more = false): ChangePage =>
   ({ list: 'L', files, next: files.length, more, liveCount });
 const reset = () => new ServerError(400, 'list_reset', 'Ask for the whole list again.');
-const fake = (parts: object) => parts as unknown as ServerAccessor;
+const fake = (parts: object) => ({ storedFolders: async () => [], ...parts }) as unknown as ServerAccessor;
 const plain = (id: string) => serverFile(id, utf8(id));
 
 describe('library manager', () => {
@@ -67,6 +68,7 @@ describe('library manager', () => {
   it('open_Unencrypted_AsksOnlyForThatFolder', async () => {
     const folders = vi.fn(async () => ['2026', '2026/12', 'Family']);
     const list = vi.fn()
+      .mockResolvedValueOnce({ files: [], next: null })
       .mockResolvedValueOnce({ files: [plain('a')], next: 'a' })
       .mockResolvedValueOnce({ files: [plain('b')], next: null });
     const manager = new DefaultLibraryManager(fake({ folders, list }), new Vault(null));
@@ -79,7 +81,7 @@ describe('library manager', () => {
     await manager.open('', report);
     await manager.open(month, report);
 
-    expect(list.mock.calls).toEqual([[month, null], [month, 'a']]);
+    expect(list.mock.calls).toEqual([['/', null], [month, null], [month, 'a']]);
     expect(seen).toEqual([[['Family', '2026'], []], [[], ['a']], [[], ['a', 'b']]]);
   });
 
@@ -118,6 +120,17 @@ describe('library manager', () => {
     expect([seen.folders, seen.files]).toEqual([['2026'], []]);
     await manager.openDeleted(report);
     expect(seen.files.map((file) => file.id)).toEqual(['b']);
+  });
+
+  it('keepThumbnail_IsShownWithoutAsking', async () => {
+    const thumbnail = vi.fn();
+    const manager = new DefaultLibraryManager(fake({ thumbnail }), new Vault(null));
+    const file = { id: 'a', hasThumbnail: false, unreadable: false } as LibraryFile;
+
+    manager.keepThumbnail(file, utf8('small'));
+
+    expect(await manager.thumbnail(file)).toMatch(/^blob:/);
+    expect(thumbnail).not.toHaveBeenCalled();
   });
 
   it('thumbnail_AskedOnceAndNotForWhatHasNone', async () => {
@@ -196,7 +209,7 @@ describe('records manager', () => {
     const records = vi.fn()
       .mockResolvedValueOnce({ list: 'L', records: [bob, ada, bad], next: 3, more: true })
       .mockResolvedValueOnce({ list: 'L', records: [gone], next: 4, more: false });
-    const manager = new DefaultRecordsManager(fake({ records }), new Vault(identity));
+    const manager = new DefaultRecordsManager(fake({ records }), new Vault(identity), {} as OutputAccessor);
 
     const entries = await list(manager);
 
@@ -212,7 +225,7 @@ describe('records manager', () => {
       .mockResolvedValueOnce(answer(ada))
       .mockResolvedValueOnce(answer(ada))
       .mockResolvedValueOnce(answer(bob));
-    const manager = new DefaultRecordsManager(fake({ records }), new Vault(identity));
+    const manager = new DefaultRecordsManager(fake({ records }), new Vault(identity), {} as OutputAccessor);
     const [entry] = await list(manager);
 
     const opened = await manager.open('contacts', entry);
@@ -225,7 +238,7 @@ describe('records manager', () => {
 
   it('open_BeforeAnyList_AsksWithoutOne', async () => {
     const records = vi.fn().mockResolvedValue({ list: 'L', records: [], next: 0, more: false });
-    const manager = new DefaultRecordsManager(fake({ records }), new Vault(null));
+    const manager = new DefaultRecordsManager(fake({ records }), new Vault(null), {} as OutputAccessor);
 
     await expect(manager.open('events', { id: 'x', version: 1, name: '', problem: null })).rejects.toThrow();
     expect(records).toHaveBeenCalledWith('events', null, 0, 1);
@@ -234,7 +247,7 @@ describe('records manager', () => {
   it('list_ListReset_StartsOverOnce', async () => {
     const records = vi.fn().mockRejectedValueOnce(reset())
       .mockResolvedValue({ list: 'L', records: [], next: 0, more: false });
-    const manager = new DefaultRecordsManager(fake({ records }), new Vault(null));
+    const manager = new DefaultRecordsManager(fake({ records }), new Vault(null), {} as OutputAccessor);
 
     expect(await list(manager)).toEqual([]);
     records.mockReset().mockRejectedValue(reset());
@@ -323,9 +336,12 @@ describe('transfer manager', () => {
       save: async (name, _type, _size, read) => void saved.push({ name, content: await collect(read()) }),
     };
     const viewable = vi.fn(async (blob: Blob) => blob);
-    const manager = new DefaultTransferManager(fake({ download }), vault, output, { viewable });
+    const thumbnail = vi.fn(async (): Promise<Uint8Array<ArrayBuffer> | null> => null);
+    const putThumbnail = vi.fn(async (..._args: unknown[]) => {});
+    const manager = new DefaultTransferManager(
+      fake({ download, putThumbnail }), vault, output, { viewable, thumbnail });
     return {
-      manager, file, saved, viewable, download,
+      manager, file, saved, viewable, download, thumbnail, putThumbnail,
       source: () => source,
       damage: () => void (stored = concat(stored, utf8('!'))),
     };
@@ -379,6 +395,88 @@ describe('transfer manager', () => {
       await reader.read();
       await expect(reader.cancel()).resolves.toBeUndefined();
     }
+  });
+
+  it.each([false, true])('text_Encrypted%s_Short_GivesAllOfIt', async (encrypted) => {
+    const { manager, file } = await setup(utf8('<script>alert(1)</script>'), encrypted);
+
+    expect(await manager.text(file)).toEqual({ text: '<script>alert(1)</script>', cut: false });
+  });
+
+  it('text_Empty_IsEmpty', async () => {
+    const { manager, file } = await setup(new Uint8Array(0), false);
+
+    expect(await manager.text(file)).toEqual({ text: '', cut: false });
+  });
+
+  it.each([false, true])('text_Encrypted%s_Long_GivesTheStart', async (encrypted) => {
+    const { manager, file } = await setup(utf8('a'.repeat(TEXT_BYTES + 100)), encrypted);
+
+    const { text, cut } = await manager.text(file);
+
+    expect(cut).toBe(true);
+    expect(text).toBe('a'.repeat(TEXT_BYTES));
+  });
+
+  it('text_NotWhatWasTagged_Fails', async () => {
+    const { manager, file } = await setup(utf8('hello'), true);
+
+    await expect(manager.text({ ...file, contentTag: '00' })).rejects.toThrow('not the file that was backed up');
+  });
+
+  it('audio_SaidToBeHtml_IsPlayedAsAudio', async () => {
+    const { manager, file, source } = await setup(utf8('x'), true);
+
+    await manager.audio({ ...file, name: 'a.mp3', contentType: 'text/html' });
+
+    expect(source().contentType).toBe('audio/mpeg');
+  });
+
+  it('pdf_SaidToBeHtml_IsGivenAsPdf', async () => {
+    const { manager, file } = await setup(utf8('%PDF-1.7'), true);
+
+    const opened = await manager.pdf({ ...file, contentType: 'text/html' });
+    const blob = await (await fetch(opened.url)).blob();
+    opened.close();
+
+    expect(blob.type).toBe('application/pdf');
+    expect(await blob.text()).toBe('%PDF-1.7');
+  });
+
+  it.each([false, true])('pdf_Encrypted%s_WithoutAPicture_SavesOne', async (encrypted) => {
+    const { manager, file, thumbnail, putThumbnail } = await setup(utf8('%PDF-1.7'), encrypted);
+    thumbnail.mockResolvedValue(utf8('small'));
+
+    const opened = await manager.pdf({ ...file, hasThumbnail: false });
+
+    expect(await opened.preview).toEqual(utf8('small'));
+    expect(putThumbnail).toHaveBeenCalledTimes(1);
+    expect(putThumbnail.mock.calls[0][3] === null).toBe(!encrypted);
+    opened.close();
+  });
+
+  it('pdf_HasAPicture_MakesNone', async () => {
+    const { manager, file, thumbnail } = await setup(utf8('%PDF-1.7'), false);
+
+    const opened = await manager.pdf({ ...file, hasThumbnail: true });
+
+    expect(await opened.preview).toBeNull();
+    expect(thumbnail).not.toHaveBeenCalled();
+    opened.close();
+  });
+
+  it.each(['drawing', 'saving'])('pdf_%sFails_StillOpens', async (part) => {
+    const { manager, file, thumbnail, putThumbnail } = await setup(utf8('%PDF-1.7'), false);
+    if (part === 'saving') {
+      thumbnail.mockResolvedValue(utf8('small'));
+      putThumbnail.mockRejectedValue(new Error('no'));
+    }
+
+    const opened = await manager.pdf({ ...file, hasThumbnail: false });
+
+    expect(await opened.preview).toBeNull();
+    expect(opened.url).toMatch(/^blob:/);
+    opened.close();
   });
 
   it('picture_Heic_IsMadeViewable', async () => {

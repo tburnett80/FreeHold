@@ -31,5 +31,6 @@ exec docker run --rm --init --user "$(id -u):$(id -g)" \
     ${network[@]+"${network[@]}"} \
     -e HOME=/tmp -e CI="${CI:-}" -e WEB_OUT=/out \
     -v "$PWD/src/FreeHold.Web":/web \
+    -v "$PWD/LICENSE":/LICENSE:ro \
     -v "$PWD/src/FreeHold.Api/wwwroot/app":/out \
     -w /web node:24-alpine sh -c "npm ci --no-audit --no-fund && $steps"

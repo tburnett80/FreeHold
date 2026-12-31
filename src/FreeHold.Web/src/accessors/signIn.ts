@@ -1,4 +1,7 @@
-// Signs in at the server's OpenID Connect provider (authorization code with PKCE), as the admin page does.
+// Signs in at the server's OpenID Connect provider (authorization code with PKCE).
+//
+// Signing in from the Admin page uses the admin client and the return address /admin/, which providers set up before
+// the Admin page was part of this app already allow. The server sends /admin/ on to /app/ with the provider's answer.
 import { sha256 } from '@noble/hashes/sha2.js';
 import { utf8 } from '../engines/bytes.ts';
 
@@ -24,7 +27,7 @@ interface Provider {
 }
 
 export class OidcSignInAccessor implements SignInAccessor {
-  private found: Promise<[Settings, Provider]> | null = null;
+  private readonly found = new Map<boolean, Promise<[Settings, Provider]>>();
   private renewing: Promise<boolean> | null = null;
   private readonly store: Storage;
   private readonly page: Location;
@@ -36,8 +39,13 @@ export class OidcSignInAccessor implements SignInAccessor {
     this.fetch = fetcher;
   }
 
-  private get redirectUri(): string {
-    return `${this.page.origin}/app/`;
+  /** Whether this tab signed in, or is signing in, as the admin page does. */
+  private get asAdmin(): boolean {
+    return this.store.getItem('web-admin') !== null;
+  }
+
+  private redirectUri(asAdmin: boolean): string {
+    return `${this.page.origin}/${asAdmin ? 'admin' : 'app'}/`;
   }
 
   signedIn(): boolean {
@@ -45,7 +53,10 @@ export class OidcSignInAccessor implements SignInAccessor {
   }
 
   async signIn(): Promise<void> {
-    const [settings, provider] = await this.discover();
+    const asAdmin = this.page.hash === '#admin';
+    const [settings, provider] = await this.discover(asAdmin);
+    if (asAdmin) this.store.setItem('web-admin', '1');
+    else this.store.removeItem('web-admin');
     const verifier = random();
     const state = random();
     this.store.setItem('web-verifier', verifier);
@@ -53,7 +64,7 @@ export class OidcSignInAccessor implements SignInAccessor {
     const query = new URLSearchParams({
       response_type: 'code',
       client_id: settings.clientId,
-      redirect_uri: this.redirectUri,
+      redirect_uri: this.redirectUri(asAdmin),
       scope: 'openid profile email',
       state,
       code_challenge: base64Url(sha256(utf8(verifier))),
@@ -65,7 +76,7 @@ export class OidcSignInAccessor implements SignInAccessor {
   async finish(): Promise<void> {
     const query = new URLSearchParams(this.page.search);
     if (!query.has('code') && !query.has('error')) return;
-    history.replaceState(null, '', this.redirectUri + this.page.hash);
+    history.replaceState(null, '', this.redirectUri(false) + this.page.hash);
     const expected = this.store.getItem('web-state');
     const verifier = this.store.getItem('web-verifier');
     this.store.removeItem('web-state');
@@ -76,7 +87,7 @@ export class OidcSignInAccessor implements SignInAccessor {
     const done = await this.request({
       grant_type: 'authorization_code',
       code: query.get('code')!,
-      redirect_uri: this.redirectUri,
+      redirect_uri: this.redirectUri(this.asAdmin),
       code_verifier: verifier,
     });
     if (!done) throw new Error('The sign-in provider did not give a token.');
@@ -98,10 +109,11 @@ export class OidcSignInAccessor implements SignInAccessor {
 
   async signOut(): Promise<void> {
     const idToken = this.store.getItem('web-id');
+    const asAdmin = this.asAdmin;
     this.clear();
-    const [, provider] = await this.discover();
+    const [, provider] = await this.discover(asAdmin);
     if (provider.end_session_endpoint && idToken) {
-      const query = new URLSearchParams({ id_token_hint: idToken, post_logout_redirect_uri: this.redirectUri });
+      const query = new URLSearchParams({ id_token_hint: idToken, post_logout_redirect_uri: this.redirectUri(asAdmin) });
       this.page.assign(`${provider.end_session_endpoint}?${query}`);
     } else {
       this.page.reload();
@@ -112,20 +124,25 @@ export class OidcSignInAccessor implements SignInAccessor {
     for (const name of ['web-access', 'web-refresh', 'web-id']) this.store.removeItem(name);
   }
 
-  private discover(): Promise<[Settings, Provider]> {
-    this.found ??= (async (): Promise<[Settings, Provider]> => {
-      const settings = (await (await this.fetch('/api/v1/web/sign-in')).json()) as Settings;
-      const address = `${settings.authority.replace(/\/$/, '')}/.well-known/openid-configuration`;
-      return [settings, (await (await this.fetch(address)).json()) as Provider];
-    })().catch((error: unknown) => {
-      this.found = null;
-      throw error;
-    });
-    return this.found;
+  private discover(asAdmin: boolean): Promise<[Settings, Provider]> {
+    let found = this.found.get(asAdmin);
+    if (!found) {
+      found = (async (): Promise<[Settings, Provider]> => {
+        const api = `/api/v1/${asAdmin ? 'admin' : 'web'}/sign-in`;
+        const settings = (await (await this.fetch(api)).json()) as Settings;
+        const address = `${settings.authority.replace(/\/$/, '')}/.well-known/openid-configuration`;
+        return [settings, (await (await this.fetch(address)).json()) as Provider];
+      })().catch((error: unknown) => {
+        this.found.delete(asAdmin);
+        throw error;
+      });
+      this.found.set(asAdmin, found);
+    }
+    return found;
   }
 
   private async request(values: Record<string, string>): Promise<boolean> {
-    const [settings, provider] = await this.discover();
+    const [settings, provider] = await this.discover(this.asAdmin);
     const response = await this.fetch(provider.token_endpoint, {
       method: 'POST',
       body: new URLSearchParams({ client_id: settings.clientId, ...values }),

@@ -468,3 +468,99 @@ describe('pictures', () => {
     await expect(new BrowserPictureAccessor().viewable(picture)).rejects.toThrow('Download it');
   });
 });
+
+describe('admin sign-in', () => {
+  const provider = { authorization_endpoint: 'https://id.test/auth', token_endpoint: 'https://id.test/token',
+    end_session_endpoint: 'https://id.test/out' };
+
+  function make(hash: string, store = new MemoryStorage()) {
+    const page = { origin: 'https://files.test', search: '', hash, assign: vi.fn(), reload: vi.fn() };
+    const fetcher = vi.fn(async (url: string, _?: RequestInit) => {
+      if (url === '/api/v1/web/sign-in') return json({ authority: 'https://id.test', clientId: 'web' });
+      if (url === '/api/v1/admin/sign-in') return json({ authority: 'https://id.test', clientId: 'admin' });
+      return url.endsWith('openid-configuration') ? json(provider) : json({ access_token: 'a', id_token: 'i' });
+    });
+    const signIn = new OidcSignInAccessor(store, page as unknown as Location, fetcher as unknown as typeof fetch);
+    const sent = () => new URL(page.assign.mock.calls[0][0]).searchParams;
+    return { signIn, store, page, fetcher, sent };
+  }
+
+  it.each([
+    ['#admin', 'admin', 'https://files.test/admin/'],
+    ['#library', 'web', 'https://files.test/app/'],
+    ['', 'web', 'https://files.test/app/'],
+  ])('signIn_From%s_UsesThatPagesClientAndReturnAddress', async (hash, client, address) => {
+    const { signIn, sent } = make(hash);
+
+    await signIn.signIn();
+
+    expect(sent().get('client_id')).toBe(client);
+    expect(sent().get('redirect_uri')).toBe(address);
+  });
+
+  it('finishAndSignOut_AfterAdminSignIn_KeepToTheAdminClientAcrossPages', async () => {
+    const visited = vi.fn();
+    vi.stubGlobal('history', { replaceState: visited });
+    const first = make('#admin');
+    await first.signIn.signIn();
+
+    // The provider returns to /admin/, and the server sends that on to /app/ as a new page.
+    const second = make('#admin', first.store);
+    second.page.search = `?code=c&state=${first.sent().get('state')}`;
+    await second.signIn.finish();
+
+    const request = String(second.fetcher.mock.calls.at(-1)![1]!.body);
+    expect(request).toContain('client_id=admin');
+    expect(request).toContain(`redirect_uri=${encodeURIComponent('https://files.test/admin/')}`);
+    expect(visited).toHaveBeenCalledWith(null, '', 'https://files.test/app/#admin');
+
+    await second.signIn.signOut();
+    expect(second.sent().get('post_logout_redirect_uri')).toBe('https://files.test/admin/');
+    vi.unstubAllGlobals();
+  });
+
+  it('signIn_ForFilesAfterAdmin_GoesBackToTheWebClient', async () => {
+    const store = new MemoryStorage();
+    store.setItem('web-admin', '1');
+    const { signIn, sent } = make('', store);
+
+    await signIn.signIn();
+
+    expect(sent().get('client_id')).toBe('web');
+    expect(store.getItem('web-admin')).toBeNull();
+  });
+});
+
+describe('server accessor, admin calls', () => {
+  it('adminCalls_EachOne_AsksTheAdminAddress', async () => {
+    const fetcher = vi.fn(async (_: string, init?: RequestInit) =>
+      init?.method === 'GET' ? json({}) : new Response(null, { status: 204 }));
+    const signIn = { token: async () => 'a' } as unknown as SignInAccessor;
+    const server = new HttpServerAccessor(signIn, fetcher as unknown as typeof fetch);
+    const limits = { storageLimitBytes: -1, fileLimitBytes: null };
+
+    await server.overview();
+    await server.users();
+    await server.setUser('u1', 'remove');
+    await server.setLimits('u1', limits);
+    await server.setLimits(null, limits);
+
+    expect(fetcher.mock.calls.map(([url, init]) => `${init!.method} ${url}`)).toEqual([
+      'GET /api/v1/admin/overview',
+      'GET /api/v1/admin/users',
+      'POST /api/v1/admin/users/u1/remove',
+      'PUT /api/v1/admin/users/u1/limits',
+      'PUT /api/v1/admin/limits',
+    ]);
+    expect(fetcher.mock.calls[4][1]!.body).toBe(JSON.stringify(limits));
+  });
+
+  it('users_NotAnAdmin_SaysWhatTheServerSaid', async () => {
+    const signIn = { token: async () => 'a' } as unknown as SignInAccessor;
+    const server = new HttpServerAccessor(
+      signIn, (async () => json({ code: 'admin_required', detail: 'Only an admin can do this.' }, 403)) as typeof fetch);
+
+    await expect(server.users()).rejects.toThrow('Only an admin can do this.');
+  });
+});
+

@@ -323,6 +323,77 @@ public sealed class DiskFileContentAccessor(DiskStorageSettings settings) : IFil
         }
     }
 
+    public async Task<string> LinkAsync(
+        Guid storageKey,
+        string path,
+        string folder,
+        string fileName,
+        bool chosen = false,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var source = LibraryPath(path);
+        LibraryPath($"{folder}/{fileName}");
+        try
+        {
+            string target;
+            string result;
+            bool linked;
+            lock (_naming)
+            {
+                var actual = ResolveFolder(folder, chosen);
+                var directory = Path.GetDirectoryName(LibraryPath($"{actual}/{fileName}"))!;
+                Directory.CreateDirectory(directory);
+                var name = FreeName(directory, fileName);
+                target = Path.Combine(directory, name);
+                result = $"{actual}/{name}";
+                linked = HardLinks.TryCreate(source, target);
+                if (!linked)
+                {
+                    // Holds the name while the content is copied.
+                    File.Create(target).Dispose();
+                }
+            }
+
+            if (linked)
+            {
+                DurableFiles.FlushFolder(Path.GetDirectoryName(target)!);
+                return result;
+            }
+
+            var copied = false;
+            try
+            {
+                await DurableFiles.WriteAsync(
+                    Path.Combine(_root, "incoming"),
+                    target,
+                    async (output, cancel) =>
+                    {
+                        await using var input = File.OpenRead(source);
+                        await input.CopyToAsync(output, cancel);
+                    },
+                    cancellationToken);
+                copied = true;
+                return result;
+            }
+            finally
+            {
+                if (!copied)
+                {
+                    File.Delete(target);
+                }
+            }
+        }
+        catch (IOException exception) when (DiskFullErrors.Contains(exception.HResult))
+        {
+            throw new StorageFullException();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            throw Unnamed("move", storageKey, exception);
+        }
+    }
+
     // Returns the folder as it is spelled on disk, so that one folder never gets a second spelling beside it.
     private string ResolveFolder(string folder, bool chosen)
     {

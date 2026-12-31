@@ -1,4 +1,4 @@
-/* The admin page's colours, so the two look like one product. Colours follow the system unless a theme is picked. */
+/* Colours follow the system unless a theme is picked. */
 :root {
   --page: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5b6470; --line: #d8dde3;
   --accent: #1f5fbf; --accent-text: #ffffff; --danger: #b3261e; --warning-back: #fdecea;
@@ -38,3 +38,5 @@ button.danger { color: var(--danger); }
 dl { display: grid; grid-template-columns: minmax(7rem, max-content) 1fr; gap: 0.25rem 1rem; margin: 0; }
 dt { color: var(--muted); }
 dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; max-width: 95vw; }
+dialog::backdrop { background: rgb(0 0 0 / 0.6); }

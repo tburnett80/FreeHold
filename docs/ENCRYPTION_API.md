@@ -28,6 +28,33 @@ CANCEL A SWAP (for a new key that is lost). The server keeps every old header, d
 Also: a superseded photo edit goes to Recently deleted rather than being erased; a replaced record version is kept only when two devices changed it, not on every edit; thumbnails do not count towards the storage limit; a replacement can be cancelled until it finishes.
 
 
+## Folders, renaming and moving
+
+For the web app and the apps' "+" upload. Photo backup needs none of it. Encrypted and unencrypted accounts alike unless said.
+
+THE TOP. A folder value of "/" is the top of the user's library: as FreeHold-Folder (percent-encoding it is fine), as "folder" in the details JSON, and in the calls below. Listings of an unencrypted account give "folder": "/" for a file there, and GET /files?folder=/ lists those files. No value, or null, still means "file it by takenAt". "/" is never part of a longer path.
+
+UPLOAD IN PIECES. PUT /files/{id} takes an optional Upload-Length: the size in bytes of the whole file. The body is then the piece that starts at Upload-Offset (0 or absent for the first), and Content-Length is the piece's. Content-Digest and every other header describe the whole file and go with each piece. A piece that leaves the file incomplete answers 204 with Upload-Offset, how much the server now has; the last one answers 201 or 200 as an upload does. A piece that goes past Upload-Length: 400 invalid_offset. A wrong offset: 409 offset_mismatch with offsetBytes, as before. Without Upload-Length nothing changes.
+
+RENAME OR MOVE A FILE. PUT /files/{id}/details. Unencrypted: {"name": "new.pdf", "folder": "Family/Scans"}; either may be left out to stay as it is, and "folder" may be "/". Encrypted: {"key": "age1...", "info": "<base64>"}, the whole new details file, at most 12288 bytes, with the new name and folder and the same sha256, sizeBytes, contentType, takenAt and editOf. 200 with the listing item. Errors: 404 file_not_found (also for one in Recently deleted), 400 invalid_name, invalid_folder, invalid_info, not_encrypted or details_not_allowed, 409 folder_unavailable, encryption_required, wrong_key, encryption_in_progress (while converting, replacing or cancelling) or busy (it changed meanwhile: read it again). The files of one item (Live Photo, edits) are moved one call each. There is no call for a whole folder: move its files one by one, then its stored folders.
+
+DUPLICATE NAMES AND REPLACING. The server refuses no name. The app compares names in the target folder ignoring case, and asks. "Keep both" sends the name "report (1).pdf": (1) first, then the next free number. "Replace" uploads the new file under a new id and, once it is stored, DELETE /files/{id} moves the old one to Recently deleted.
+
+STORED FOLDERS. A folder with a file in it exists by itself. A folder the user creates is stored as well, so that it stays while empty.
+- GET /folders -> {"folders": [{"id", "path": "Family/Scans"|null, "key": "age1..."|null, "info": "<base64>"|null}]}. Unencrypted entries have path; encrypted ones key and info. During a conversion the list is mixed, so go by each entry's key.
+- PUT /folders/{id} (id chosen by the client) creates or changes one, which is how one is renamed or moved. Unencrypted: {"path"}. Encrypted: {"key", "info"}, an age file, at most 12288 bytes, of {"path": "Family/Scans"}. 204. Errors: 400 invalid_folder, invalid_info, not_encrypted or details_not_allowed, 409 encryption_required, wrong_key, encryption_in_progress or too_many_folders (10000).
+- DELETE /folders/{id} -> 204, or 404 folder_not_found. It removes the stored folder only, never a file. To delete a folder, delete its files (they go to Recently deleted), then its stored folder and those below it.
+- GET /files/folders of an unencrypted account includes the stored folders and those above them.
+- Two entries may name one path, so go by the path and delete them all.
+
+FOLDERS AND KEYS. Turning encryption on, the server seals the stored folder names itself. Replacing a key, the app re-locks them:
+- POST /account/key/replacement takes "folders": true from an app that does. Without it, and with encrypted stored folders, it is refused with 409 app_update_needed and nothing changes.
+- GET /account and PUT .../replacement/items answer "foldersRemaining".
+- GET /account/key/replacement/items also returns "folders": [{"id", "info", "sha256"}]: info is the whole stored age file, sha256 (hex) is of it. Open its header with the old key, re-lock the same file key to the new key, and check that it opens.
+- PUT /account/key/replacement/items takes "folders": [{"id", "sha256", "info"}]: the sha256 from the GET and the new info. An entry that no longer matches is skipped ({"type": "folder", "id"}).
+- GET /account/key/others lists "folders": [{"id", "key"}], and encryption.failed may name one with type "folder". Delete it with DELETE /folders/{id}.
+- Cancelling puts the old names back.
+
 ---
 
 Everything below is for whoever writes tests. It is the design the server is being built to, and it changes with the code. Changes to the API above are made in this file first.
@@ -42,6 +69,7 @@ Paths are relative to the storage root. `<user>` is the user's numeric id. `<nam
 | Encrypted | `library/<user>/<xx>/<name>.age` and `library/<user>/<xx>/<name>.info.age` | `records/<user>/<contacts or events>/<name>.age` |
 
 - Thumbnails of both: `thumbnails/<xx>/<name>`, with a new `<name>` each time one is stored or rewritten.
+- Stored folders: `folders/<user>/<id>.json`, holding `{"path"}`, or `{"key", "info"}` when encrypted, where `info` is the age file in base64.
 - Uploads still arriving: `incoming/`. `erased/` holds only empty markers.
 - The details file is the age encryption of the details JSON above.
 - A record file holds exactly the record's content: the app's JSON, or the age file of it.

@@ -17,6 +17,7 @@ public sealed class FileManager(
     BinRetention retention,
     RemovedRetention removed,
     IRecordAccessor records,
+    IFolderAccessor storedFolders,
     AccessSettings access,
     UploadRetention uploadRetention,
     TimeProvider timeProvider,
@@ -132,6 +133,164 @@ public sealed class FileManager(
         }
     }
 
+    public async Task<FileDetailsResult> ChangeDetailsAsync(
+        FileDetailsChange change, CancellationToken cancellationToken = default)
+    {
+        var (user, file) = await FindAsync(change.User, change.FileId, cancellationToken);
+        if (user is null || file is not { DeletedAt: null, ErasedAt: null, Path: { } oldPath })
+        {
+            return new FileDetailsResult(FileDetailsOutcome.FileNotFound);
+        }
+
+        if (user.Encryption
+            is EncryptionState.Converting or EncryptionState.Replacing or EncryptionState.Cancelling)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.EncryptionInProgress);
+        }
+
+        if (change.Key != user.PublicKey)
+        {
+            return change.Key is null
+                ? new FileDetailsResult(FileDetailsOutcome.EncryptionRequired)
+                : new FileDetailsResult(FileDetailsOutcome.WrongKey, CurrentKey: user.PublicKey);
+        }
+
+        var encrypted = change.Key is not null;
+        if (encrypted && file.EncryptionKey != change.Key)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.EncryptionInProgress);
+        }
+
+        if (encrypted && (change.Name is not null || change.Folder is not null))
+        {
+            return new FileDetailsResult(FileDetailsOutcome.DetailsNotAllowed);
+        }
+
+        if (encrypted && !await IsAgeFileAsync(change.Info, cancellationToken))
+        {
+            return new FileDetailsResult(FileDetailsOutcome.NotEncrypted);
+        }
+
+        var name = change.Name ?? file.Name;
+        LibraryPlace place;
+        if (encrypted)
+        {
+            // A new place, so that the old copy stays whole until the row points at the new one.
+            place = paths.PlaceEncrypted(user.Id, Guid.NewGuid());
+        }
+        else
+        {
+            var current = paths.NameOfFolder(oldPath);
+            var folder = change.Folder is null ? current : paths.ReadFolder(change.Folder);
+            if (folder is null)
+            {
+                return new FileDetailsResult(FileDetailsOutcome.InvalidFolder);
+            }
+
+            var moves = !string.Equals(folder, current, StringComparison.Ordinal);
+            if (!moves && string.Equals(name, file.Name, StringComparison.Ordinal))
+            {
+                return new FileDetailsResult(
+                    FileDetailsOutcome.Changed,
+                    await ToStoredFileAsync(file, RetentionOf(user), cancellationToken));
+            }
+
+            // A file that stays in its folder stays there, also in one that could not be chosen now.
+            place = paths.Place(user.Id, file.TakenAt, name, folder) with { Chosen = moves };
+        }
+
+        // An earlier old copy has to be gone before another can be noted.
+        await replaced.RemoveAsync(user.Id, file, cancellationToken);
+        string path;
+        try
+        {
+            path = await contents.LinkAsync(
+                file.StorageKey, oldPath, place.Folder, place.FileName, place.Chosen, cancellationToken);
+        }
+        catch (FolderUnavailableException)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.FolderUnavailable);
+        }
+        catch (StorageFullException)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.ServerStorageFull);
+        }
+
+        var switched = false;
+        try
+        {
+            if (change.Info is not null)
+            {
+                await contents.WriteInfoAsync(path, change.Info, cancellationToken);
+            }
+
+            switched = await index.SwitchContentAsync(
+                user.Id, file with { Name = name, Path = path }, oldPath, cancellationToken);
+        }
+        catch (StorageFullException)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.ServerStorageFull);
+        }
+        catch (DataStoreException)
+        {
+            // Whether the row changed is not known, so both copies stay.
+            switched = true;
+            throw;
+        }
+        finally
+        {
+            if (!switched)
+            {
+                await RemoveCopyAsync(file.PublicId, path);
+            }
+        }
+
+        if (!switched)
+        {
+            return new FileDetailsResult(FileDetailsOutcome.Busy);
+        }
+
+        var changed = await index.FindAsync(user.Id, change.FileId, CancellationToken.None) ?? file;
+        await RemoveOldCopyAsync(user.Id, changed);
+        return new FileDetailsResult(
+            FileDetailsOutcome.Changed,
+            await ToStoredFileAsync(changed, RetentionOf(user), CancellationToken.None));
+    }
+
+    // One that cannot be removed now is tried again by the hourly clean-up.
+    private async Task RemoveOldCopyAsync(long userId, FileRecord file)
+    {
+        try
+        {
+            await replaced.RemoveAsync(userId, file, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is DataStoreException or IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning("Could not remove the old copy of file {FileId}.", file.PublicId);
+        }
+    }
+
+    private async Task RemoveCopyAsync(Guid fileId, string path)
+    {
+        try
+        {
+            await contents.RemoveAsync(path, CancellationToken.None);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            logger.LogWarning("Could not remove the unused copy of file {FileId}.", fileId);
+        }
+    }
+
+    private static void AddWithParents(SortedSet<string> folders, string folder)
+    {
+        // Stops at the first one already there, whose parents are too.
+        while (folder.Length > 0 && folders.Add(folder))
+        {
+            folder = folder[..Math.Max(folder.LastIndexOf('/'), 0)];
+        }
+    }
+
     public async Task<long> GetUploadOffsetAsync(
         UserIdentity user, Guid fileId, CancellationToken cancellationToken = default)
     {
@@ -168,9 +327,12 @@ public sealed class FileManager(
         }
 
         // One extra shows whether there is another page.
-        var folderPath = folder is null
-            ? null
-            : string.Create(CultureInfo.InvariantCulture, $"{record.Id}/{folder}");
+        var folderPath = folder switch
+        {
+            null => null,
+            LibraryPathEngine.Top => record.Id.ToString(CultureInfo.InvariantCulture),
+            _ => string.Create(CultureInfo.InvariantCulture, $"{record.Id}/{folder}"),
+        };
         var files = await index.ListAsync(record.Id, after, limit + 1, folderPath, cancellationToken);
         return await ToPageAsync(files, limit, RetentionOf(record), cancellationToken);
     }
@@ -214,11 +376,15 @@ public sealed class FileManager(
         var folders = new SortedSet<string>(StringComparer.Ordinal);
         foreach (var path in await index.ListPathsAsync(record.Id, cancellationToken))
         {
-            // Stops at the first one already there, whose parents are too.
-            var folder = paths.FolderOf(path);
-            while (folder.Length > 0 && folders.Add(folder))
+            AddWithParents(folders, paths.FolderOf(path));
+        }
+
+        // Those the user created, which may hold nothing yet.
+        foreach (var stored in await storedFolders.ListAsync(record.Id, cancellationToken))
+        {
+            if (stored.Path is { } path)
             {
-                folder = folder[..Math.Max(folder.LastIndexOf('/'), 0)];
+                AddWithParents(folders, path);
             }
         }
 
@@ -377,6 +543,7 @@ public sealed class FileManager(
             {
                 await index.MarkAllErasedAsync(user.Id, now, cancellationToken);
                 await records.EraseAllAsync(user.Id, now, cancellationToken);
+                await storedFolders.DeleteAllAsync(user.Id, cancellationToken);
                 await RemoveReplacedAsync(user.Id, cancellationToken);
                 continue;
             }
@@ -463,6 +630,11 @@ public sealed class FileManager(
                 request.Offset,
                 file.SizeBytes,
                 cancellationToken);
+            if (request.InPieces && staged.Length < file.SizeBytes)
+            {
+                return (new UploadResult(UploadOutcome.Incomplete, OffsetBytes: staged.Length), null);
+            }
+
             if (staged.Length != file.SizeBytes || !staged.Sha256.AsSpan().SequenceEqual(file.Sha256))
             {
                 return (new UploadResult(UploadOutcome.ContentMismatch), null);
@@ -651,7 +823,7 @@ public sealed class FileManager(
             file.DeletedAt,
             file.DeletedAt + kept,
             file.Thumbnail is not null,
-            encrypted || file.Path is null ? null : paths.FolderOf(file.Path),
+            encrypted || file.Path is null ? null : paths.NameOfFolder(file.Path),
             file.ContentTag,
             file.EditOf,
             file.EncryptionKey,

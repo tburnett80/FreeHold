@@ -62,7 +62,7 @@ internal static class DurableFiles
     }
 
     // .NET cannot open a folder to flush it. Windows needs no such step for a rename.
-    private static void FlushFolder(string folder)
+    public static void FlushFolder(string folder)
     {
         if (OperatingSystem.IsWindows())
         {

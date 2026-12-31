@@ -1,9 +1,12 @@
 <script lang="ts">
+  import { kindOf } from '../engines/fileKind.ts';
   import type { LibraryManager } from '../managers/library.ts';
   import type { LibraryFile } from '../models.ts';
+  import FileIcon from './FileIcon.svelte';
 
   let { library, file }: { library: LibraryManager; file: LibraryFile } = $props();
-  let url = $state<string | null>(null);
+  // Null once it is known that there is no picture.
+  let url = $state<string | null | undefined>(undefined);
 
   // Asked for only when it comes near the screen.
   function near(node: HTMLElement) {
@@ -20,16 +23,19 @@
   }
 </script>
 
-<span {@attach near}>
+<span class="frame" {@attach near}>
   {#if url}
-    <img src={url} alt={file.name}>
+    <!-- A page reads from its top, so that is the part of it a square tile keeps. -->
+    <img class={{ page: kindOf(file.name, file.contentType) === 'pdf' }} src={url} alt={file.name} draggable="false">
   {:else}
+    {#if url === null}<FileIcon kind={kindOf(file.name, file.contentType)} />{/if}
     <span class="name">{file.name}</span>
   {/if}
 </span>
 
 <style>
-  span { display: flex; width: 100%; height: 100%; align-items: center; justify-content: center; }
+  .frame { display: flex; flex-direction: column; gap: 0.4rem; width: 100%; height: 100%; align-items: center; justify-content: center; }
   img { width: 100%; height: 100%; object-fit: cover; }
-  .name { padding: 0.25rem; font-size: 0.75rem; overflow-wrap: anywhere; color: var(--muted); text-align: center; }
+  img.page { object-position: top; }
+  .name { max-width: 100%; max-height: 2.6rem; overflow: hidden; padding: 0 0.25rem; line-height: 1.3; font-size: 0.75rem; overflow-wrap: anywhere; color: var(--muted); text-align: center; }
 </style>

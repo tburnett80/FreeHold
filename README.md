@@ -13,7 +13,7 @@ Open `https://<your server>/app/` to view, download, delete and recover your fil
 
 ## Administration
 
-Open `https://<your server>/admin/` and sign in as a named admin to approve people, set limits, remove users and see storage use. Your provider needs a public client that uses PKCE, allows that redirect address and your server's origin, and issues tokens for `Authentication__Audience`.
+Open `https://<your server>/admin/` (the web app's Admin page) and sign in as a named admin to approve people, set limits, remove users and see storage use. Your provider needs a public client that uses PKCE, allows that redirect address and your server's origin, and issues tokens for `Authentication__Audience`.
 
 ## Encryption
 
@@ -29,7 +29,9 @@ The number is the user's folder under `library/`. The script cannot tell items i
 
 ## Licenses
 
-See [LICENSE](LICENSE), and [the third-party notices](src/THIRD-PARTY-NOTICES.txt), which are also published with the server.
+FreeHold is under the [GNU Affero General Public License, version 3](LICENSE). See also [the third-party notices](src/THIRD-PARTY-NOTICES.txt), which are also published with the server.
+
+The container image also holds software from its base, [`mcr.microsoft.com/dotnet/aspnet:10.0-noble-chiseled-extra`](https://github.com/dotnet/dotnet-docker), which is .NET on Ubuntu, each part under its own licence. The copyright files are inside the image, in `/usr/share/dotnet` and `/usr/share/doc`, and [Ubuntu publishes the source of its packages](https://launchpad.net/ubuntu).
 
 ## Memory
 
@@ -61,7 +63,7 @@ Set these as environment variables on the container.
 | `ConnectionStrings__FreeHold` | Database connection string. For SQLite, the database file, as `Data Source=` and a full path | SQLite: `freehold.db` in `Storage__RootPath` (`/data/freehold.db`). Others: required |
 | `Database__Provider` | `Sqlite`, `PostgreSql` or `SqlServer` | `Sqlite` |
 | `Admin__Emails__0`, `Admin__Subjects__0` | Who runs the server, by verified email address or by subject at the provider. Add `__1` and so on for more | at least one, unless approval is off |
-| `Admin__ClientId` | Client that the admin page signs in as. Its redirect address is `https://<your server>/admin/` | `Authentication__ClientId` |
+| `Admin__ClientId` | Client that the web app signs in as from its Admin page. Its redirect address is `https://<your server>/admin/` | `Authentication__ClientId` |
 | `Web__ClientId` | Client that the web app signs in as. Its redirect address is `https://<your server>/app/` | `Admin__ClientId` |
 | `Access__RequireApproval` | New users wait for an admin. `false` lets anyone who can sign in use the server | `true` |
 | `Access__RemovedRetentionDays` | Days a removed user's data is kept | 30 |

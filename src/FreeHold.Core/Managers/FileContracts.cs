@@ -26,7 +26,42 @@ public sealed record UploadRequest(
     string? ContentTag = null,
     string? Key = null,
     byte[]? Info = null,
-    Guid? EditOf = null);
+    Guid? EditOf = null,
+    bool InPieces = false);
+
+/// <summary>Another name or folder for a stored file.</summary>
+/// <param name="Name">For an unencrypted file. Null leaves it.</param>
+/// <param name="Folder">For an unencrypted file: a folder, or "/" for the top. Null leaves it.</param>
+/// <param name="Key">The age recipient the new details are encrypted to.</param>
+/// <param name="Info">The whole new details file of an encrypted file.</param>
+public sealed record FileDetailsChange(
+    UserIdentity User,
+    Guid FileId,
+    string? Name = null,
+    string? Folder = null,
+    string? Key = null,
+    byte[]? Info = null);
+
+public enum FileDetailsOutcome
+{
+    Changed,
+    FileNotFound,
+    InvalidFolder,
+    FolderUnavailable,
+    EncryptionRequired,
+    WrongKey,
+    NotEncrypted,
+
+    /// <summary>A name or folder was sent in the clear for an encrypted file.</summary>
+    DetailsNotAllowed,
+    EncryptionInProgress,
+    ServerStorageFull,
+
+    /// <summary>The file changed meanwhile.</summary>
+    Busy,
+}
+
+public sealed record FileDetailsResult(FileDetailsOutcome Outcome, StoredFile? File = null, string? CurrentKey = null);
 
 public enum UploadOutcome
 {
@@ -70,6 +105,9 @@ public enum UploadOutcome
 
     /// <summary>The file this is an edit of is not one of the user's.</summary>
     UnknownOriginal,
+
+    /// <summary>A piece was stored, and more of the file is still to come.</summary>
+    Incomplete,
 }
 
 /// <param name="File">Set when the file is stored.</param>

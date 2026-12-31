@@ -1,0 +1,13 @@
+The web app decodes HEIC pictures with libheif 1.23.7 and, built into it, libde265 1.0.15. Both are covered by the
+GNU Lesser General Public License, version 3. Its text, and that of the GNU General Public License it adds to, are
+below under "libheif-js".
+
+They are not part of FreeHold's code. They are served as their own file, vendor/libheif/libheif-bundle.mjs, which you
+may replace with your own build of them.
+
+Their source, and the scripts that built that file (with Emscripten 3.1.61, unmodified):
+
+  https://github.com/strukturag/libheif/releases/tag/v1.23.7
+  https://github.com/strukturag/libde265/releases/tag/v1.0.15
+  https://github.com/catdad-experiments/libheif-emscripten/releases/tag/v1.23.7
+  https://github.com/catdad-experiments/libheif-js
