@@ -73,6 +73,12 @@ The database is kept in memory. Restarting its container empties it and creates 
 - When a required service is unavailable, integration tests report as skipped (`Assert.Inconclusive`).
 - In CI (`CI=true`), a missing service or skipped test fails the run.
 
+## Web app
+
+`scripts/web.sh`, run from the repository root, type-checks, tests (Vitest, in `FreeHold.Web/tests/`) and builds the web app in a Node container. CI runs it before building the image. Its coverage report is printed, and new and changed lines need the same 80%. Test names are `Method_Condition_Result`, with made-up keys and data.
+
+`scripts/web.sh dev` serves it on `http://localhost:5191/app/` against the server named in `FREEHOLD_SERVER`, whose sign-in provider must allow that return address.
+
 ## Coverage
 
 - At least 80% line coverage on new and changed lines, compared with `main` (set `COVERAGE_BASE` to compare with something else). The script fails below that. CI must fetch enough history to find where the branch started.

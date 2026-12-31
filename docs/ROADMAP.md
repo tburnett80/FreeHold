@@ -112,7 +112,7 @@ In no particular order:
 - Other files, and backup or sync settings per folder (R2, R9).
 - Notes on contacts, which needs Apple's permission.
 - Review of the encryption by the community, with a private way to report problems.
-- Web client where users see their own data.
+- Web app: uploading, then the admin page moving onto it. Viewing, downloading and deleting are built (R32, R33).
 - Sending the private key directly from one phone to another.
 - An Android app named FreeHoldHaven (was phase 5), with the iPhone app's icon and branding, as close to it in appearance and function as possible. It may back up more, as Android is more open than the iPhone.
   - It covers what phases 1, 3, 4 and 6 give the iPhone.

@@ -61,6 +61,11 @@ Android may support more than iPhone. Each app supports what its platform permit
 - **R29.** Whoever sets up the server names the admin users in its settings, as many as they want. There is no default admin account and there are no default credentials.
 - **R30.** By the end of the project, setup can install the tables into a fresh, empty database that the user chose. FreeHold publishes no database image.
 
+## Web app
+
+- **R32.** The server has a web app where users view, download, delete and recover their photos, videos and files, and view their contacts and calendar entries. Files are shown one folder at a time. Uploading from it comes later. It is separate from the admin interface.
+- **R33.** The web app decrypts in the browser with the user's private key, which is never sent to the server. A reload keeps the key; closing the tab or signing out drops it.
+
 ## Encryption and keys
 
 - **R10.** Encryption is off unless the user turns it on, at onboarding or later. It cannot be turned off again. Turning it on for an account with data encrypts what the server already holds, one item at a time, without the phone uploading it again, and carries on after an interruption. An unencrypted copy is erased only once the encrypted one is safely stored.
@@ -85,7 +90,6 @@ Not part of the first release.
 
 ## Not planned for now
 
-- A web client where users see their own data. It is a future phase, separate from the admin interface.
 - Server features that need to read content, such as thumbnails or search.
 
 ## Open questions

@@ -64,3 +64,6 @@ test-artifacts/
 
 # Files stored by a local development server
 .data/
+
+# The web app, built from FreeHold.Web into the server by scripts/web.sh.
+src/FreeHold.Api/wwwroot/app/

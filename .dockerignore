@@ -4,3 +4,8 @@
 **/bin
 **/obj
 **/.claude
+**/node_modules
+**/dist
+**/coverage
+# Built in the image.
+src/FreeHold.Api/wwwroot/app

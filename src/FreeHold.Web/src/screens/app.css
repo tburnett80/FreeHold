@@ -1,0 +1,40 @@
+/* The admin page's colours, so the two look like one product. Colours follow the system unless a theme is picked. */
+:root {
+  --page: #f6f7f9; --panel: #ffffff; --text: #1b1f24; --muted: #5b6470; --line: #d8dde3;
+  --accent: #1f5fbf; --accent-text: #ffffff; --danger: #b3261e; --warning-back: #fdecea;
+  color-scheme: light;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --page: #111418; --panel: #1a1f25; --text: #e6e9ed; --muted: #9aa4b0; --line: #303842;
+    --accent: #7aa7ee; --accent-text: #0d1117; --danger: #f2948d; --warning-back: #3a1f1e;
+    color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --page: #111418; --panel: #1a1f25; --text: #e6e9ed; --muted: #9aa4b0; --line: #303842;
+  --accent: #7aa7ee; --accent-text: #0d1117; --danger: #f2948d; --warning-back: #3a1f1e;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; font: 15px/1.5 system-ui, sans-serif; background: var(--page); color: var(--text); }
+h1 { font-size: 1.15rem; margin: 0; }
+h2 { font-size: 1rem; margin: 0 0 0.5rem; }
+main { max-width: 68rem; margin: 0 auto; padding: 1rem; }
+section.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 1rem; margin-bottom: 1rem; }
+button, select, input, textarea { font: inherit; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 0.3rem 0.7rem; }
+button { cursor: pointer; }
+button:hover:enabled { border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+button.danger { color: var(--danger); }
+.muted { color: var(--muted); }
+.warning { background: var(--warning-back); border-radius: 6px; padding: 0.5rem 0.75rem; }
+.row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
+.spread { justify-content: space-between; }
+.list { list-style: none; margin: 0; padding: 0; }
+.list li { border-top: 1px solid var(--line); }
+dl { display: grid; grid-template-columns: minmax(7rem, max-content) 1fr; gap: 0.25rem 1rem; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; }

@@ -2,7 +2,9 @@
 
 Design, build and testing rules for the FreeHold server: a .NET process, run in Docker, that backs up data from mobile clients.
 
-The mobile clients live in separate repositories. The server includes an admin web interface at `/admin/`: static files in `FreeHold.Api/wwwroot/admin/`, with no framework, build step or outside resource. It signs in at the provider from the browser (authorization code with PKCE) and calls the admin API, which checks every request. It only ever sets text as text, and has light and dark themes. A web client for users' own data is a later phase.
+The mobile clients live in separate repositories. The server includes an admin web interface at `/admin/`: static files in `FreeHold.Api/wwwroot/admin/`, with no framework, build step or outside resource. It signs in at the provider from the browser (authorization code with PKCE) and calls the admin API, which checks every request. It only ever sets text as text, and has light and dark themes. 
+
+The web app at `/app/`, where users see their own data, is in `FreeHold.Web/`: TypeScript and Svelte 5 (runes only), built by Vite in the Docker build and served from `wwwroot/app/`. It has the server's layers: screens call Managers, Managers call Engines and Accessors, each behind an interface, and only `setup.ts` names the concrete classes. The admin page is to move onto it.
 
 ## Principles
 
@@ -47,7 +49,7 @@ src/tests/  one test project; tiers are separated by category (see TESTING.md)
 
 - Clients authenticate with an external OpenID Connect provider. The server validates tokens and never stores passwords.
 - Use standard OIDC only, so any compliant provider works. No provider-specific code.
-- Every endpoint requires a valid token, except health, the admin page's files, and `GET /api/v1/connection` and `GET /api/v1/admin/sign-in`, which say where to sign in.
+- Every endpoint requires a valid token, except health, the admin page's and web app's files, and `GET /api/v1/connection`, `GET /api/v1/admin/sign-in` and `GET /api/v1/web/sign-in`, which say where to sign in.
 - A new user waits for an admin's approval unless `Access__RequireApproval` is false. Admins are named in the settings, by subject or verified email address; there is no default admin.
 - Users can reach only their own data.
 - A user is identified by the token's issuer and subject together.
