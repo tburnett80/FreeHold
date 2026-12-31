@@ -62,6 +62,26 @@ public sealed class ReplacedCopyEngine(
         }
     }
 
+    public async Task RemoveAbandonedAsync(
+        DateTimeOffset notedBefore, CancellationToken cancellationToken = default)
+    {
+        foreach (var (userId, kind, contentId, encrypted) in
+            await recordContents.ListPendingAsync(notedBefore, cancellationToken))
+        {
+            // Only a file that no row knows of. The server may have stopped after saving one.
+            var used = (await records.ListAllAsync(userId, cancellationToken))
+                    .Any(r => r.ContentId == contentId || r.ReplacedContentId == contentId)
+                || (await records.ListVersionsAsync(userId, cancellationToken))
+                    .Any(v => v.ContentId == contentId || v.ReplacedContentId == contentId);
+            if (!used)
+            {
+                await recordContents.DeleteAsync(userId, kind, contentId, encrypted, cancellationToken);
+            }
+
+            await recordContents.ClearPendingAsync(userId, kind, contentId, encrypted, cancellationToken);
+        }
+    }
+
     // An old copy may have been encrypted or not.
     private async Task RemoveContentAsync(
         long userId, string kind, Guid contentId, CancellationToken cancellationToken)

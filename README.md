@@ -35,9 +35,11 @@ The server runs in 512 MB. With less than it needs for many large contacts at on
 
 The server never changes an existing database. A version that needs new tables does not start on an old one.
 
-## Restoring a database backup
+## Backups
 
-After restoring the database from a backup, run this once with the database's owner account (the file itself for SQLite), with a value you have not used before, so that the apps load their lists afresh:
+Back up the database and the storage folder together, and restore both from the same backup. Neither is enough alone: without the files the database lists what it cannot give, and without the database the files are not listed.
+
+After restoring them, run this once with the database's owner account (the file itself for SQLite), with a value you have not used before, so that the apps load their lists afresh. For contacts and calendar entries they also send back what the backup lacks:
 
 ```sql
 UPDATE users SET list_id = 'restored-2026-01-31';

@@ -13,7 +13,7 @@ Where things stand (2026-12-30):
 | 2 Administration | done | waiting and refused screens belong to the app |
 | 3 Photos and videos | done; automatic backup was built before the admin interface | automatic backup built; see the app's repository for what is left |
 | 4 Encryption | done, including turning it on later and replacing the key | see the app's repository |
-| 6 Contacts and calendar | the sync API is done | not started |
+| 6 Contacts and calendar | the sync API is done | iPhone app syncs both; see the app's repository for what is left |
 
 The first release is phases 0 to 4 and 6. Phase 5, Android, moved to Later (decided 2026-12-30); the other numbers are unchanged. No outside expert has audited the encryption.
 

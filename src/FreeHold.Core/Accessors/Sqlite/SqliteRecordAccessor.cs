@@ -32,6 +32,12 @@ public sealed class SqliteRecordAccessor(DbDataSource dataSource) : IRecordAcces
 
     private const string KeySql = "SELECT public_key FROM users WHERE id = @user_id";
 
+    private const string ListSql =
+        """
+        SELECT list_id, (SELECT CAST(COALESCE(MAX(version), 0) AS BIGINT) FROM records WHERE user_id = @user_id)
+        FROM users WHERE id = @user_id
+        """;
+
     private const string NextVersionSql =
         "SELECT CAST(COALESCE(MAX(version), 0) + 1 AS BIGINT) FROM records WHERE user_id = @user_id";
 
@@ -124,6 +130,13 @@ public sealed class SqliteRecordAccessor(DbDataSource dataSource) : IRecordAcces
     private const string ClearVersionSql =
         "UPDATE record_versions SET replaced_content_id = NULL "
         + "WHERE user_id = @user_id AND replaced_content_id = @content_id";
+
+    public async Task<RecordList> GetListAsync(long userId, CancellationToken cancellationToken = default) =>
+        (await QueryAsync(
+            ListSql,
+            reader => new RecordList(reader.GetString(0), reader.GetInt64(1)),
+            cancellationToken,
+            ("user_id", userId)))[0];
 
     public async Task<IReadOnlyList<RecordRow>> ListChangesAsync(
         long userId, string kind, long afterVersion, int limit, CancellationToken cancellationToken = default) =>

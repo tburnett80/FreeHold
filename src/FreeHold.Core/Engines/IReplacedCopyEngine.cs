@@ -14,4 +14,9 @@ public interface IReplacedCopyEngine
 
     /// <summary>Every replaced copy of the user's files, contacts and events.</summary>
     Task RemoveAllAsync(long userId, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// Removes contact and calendar content that was written before a time and never saved, as when the server stopped.
+    /// </summary>
+    Task RemoveAbandonedAsync(DateTimeOffset notedBefore, CancellationToken cancellationToken = default);
 }

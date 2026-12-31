@@ -5,6 +5,9 @@ namespace FreeHold.Core.Accessors;
 /// </summary>
 public interface IRecordAccessor
 {
+    /// <summary>Which list the user's versions belong to, and the highest of them.</summary>
+    Task<RecordList> GetListAsync(long userId, CancellationToken cancellationToken = default);
+
     /// <summary>Records changed after a version, deleted ones too, in the order they changed.</summary>
     Task<IReadOnlyList<RecordRow>> ListChangesAsync(
         long userId, string kind, long afterVersion, int limit, CancellationToken cancellationToken = default);
@@ -62,6 +65,9 @@ public interface IRecordAccessor
     /// <summary>Forgets a replaced copy, once it is deleted.</summary>
     Task ClearReplacedAsync(long userId, Guid contentId, CancellationToken cancellationToken = default);
 }
+
+/// <param name="ListId">Changes when the database is rebuilt or restored, so versions from before mean nothing.</param>
+public sealed record RecordList(string ListId, long LastVersion);
 
 /// <param name="Version">Rises with every change to any of the user's records.</param>
 /// <param name="EditedAt">When the user made the change, as the client sent it.</param>

@@ -22,4 +22,18 @@ public interface IRecordContentAccessor
 
     Task DeleteAsync(
         long userId, string kind, Guid contentId, bool encrypted, CancellationToken cancellationToken = default);
+
+    /// <summary>Notes, so that it lasts, that content is about to be written for a change not yet saved.</summary>
+    /// <exception cref="StorageFullException">There is no room for it.</exception>
+    Task NotePendingAsync(
+        long userId, string kind, Guid contentId, bool encrypted, CancellationToken cancellationToken = default);
+
+    Task ClearPendingAsync(
+        long userId, string kind, Guid contentId, bool encrypted, CancellationToken cancellationToken = default);
+
+    /// <summary>The notes written before a time and never cleared.</summary>
+    Task<IReadOnlyList<PendingContent>> ListPendingAsync(
+        DateTimeOffset notedBefore, CancellationToken cancellationToken = default);
 }
+
+public sealed record PendingContent(long UserId, string Kind, Guid ContentId, bool Encrypted);

@@ -216,7 +216,7 @@ The server detects changes without reading content. `{kind}` is `contacts` or `e
 
 | Call | Effect |
 |---|---|
-| `GET /api/v1/sync/{kind}?after=&limit=` | `{records, next, more}`: what changed after a version, deletes included. Start at 0 |
+| `GET /api/v1/sync/{kind}?list=&after=&limit=` | `{list, records, next, more}`: what changed after a version, deletes included. Start with no `list` and `after` 0 |
 | `PUT /api/v1/sync/{kind}/{id}` | `{content, editedAt, baseVersion}` adds, changes or brings back a record |
 | `DELETE /api/v1/sync/{kind}/{id}?editedAt=&baseVersion=` | deletes it, keeping the content |
 | `GET /api/v1/sync/{kind}/replaced`, `DELETE .../replaced/{entryId}` | versions kept from a conflict, and erasing one |
@@ -231,8 +231,11 @@ The server detects changes without reading content. `{kind}` is `contacts` or `e
 | `deletedAt` | lets a delete sync and be undone |
 | `content` | the whole record as base64, encrypted by the client if the account is |
 
+- `list` is the one `GET /api/v1/files/changes` gives. Answering 409 `list_reset` (another list, a version above the user's highest, or `after` without a list) means the database was rebuilt or restored: the app forgets its positions and versions, asks again from 0, and sends what the server lacks. It never takes a missing record for a deleted one.
 - The last change to arrive wins. When it did not start from the current version, the version it replaced is kept until the user's retention ends.
 - Each record's content is a file of its own under `records/`; the database holds only what is needed to sync it.
+- A record or kept version whose file is gone is returned with `contentMissing` true and `content` null, never as empty. A `PUT` with the current version stores it again.
+- A write is noted under `pending/` until its row is saved. A note older than the retention of unfinished uploads has its file removed, if no row knows of it.
 - Deleted records are erased after the user's retention, leaving an empty `content`. The row and its version stay, so a device that was away longer still learns of the delete.
 - A page holds at most 4 MB of content, or one record. Ask again while `more` is true.
 - A record is at most `Sync__MaxRecordBytes` (10 MB), only to guard against abuse. Records and kept versions count towards the user's storage limit, and saving one is refused with 507 `user_limit_reached` when it does not fit.

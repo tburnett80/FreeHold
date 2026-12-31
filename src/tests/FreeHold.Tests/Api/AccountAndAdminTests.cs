@@ -277,6 +277,67 @@ public sealed class AccountAndAdminTests : IDisposable
         Assert.AreEqual("", changes.GetProperty("records")[0].GetProperty("content").GetString());
     }
 
+    // As after a database was restored without the files of its time.
+    [TestMethod]
+    public async Task Sync_ContentFileGone_IsSaidToBeMissing_AndCanBeSentAgain()
+    {
+        var server = Server(("Access:RequireApproval", "false"));
+        using var user = Client(server, _user);
+        var id = Guid.NewGuid();
+        var now = DateTimeOffset.UtcNow;
+        var first = await JsonAsync(await PutRecordAsync(user, "contacts", id, "one", now));
+        await JsonAsync(await PutRecordAsync(user, "contacts", id, "two", now));
+        var records = Path.Combine(server.StorageRoot, "records");
+        Assert.IsEmpty(Directory.GetFiles(Path.Combine(server.StorageRoot, "pending")));
+        foreach (var path in Directory.GetFiles(records, "*", SearchOption.AllDirectories))
+        {
+            File.Delete(path);
+        }
+
+        var lost = (await JsonAsync(await user.GetAsync("/api/v1/sync/contacts", Token))).GetProperty("records")[0];
+        var kept = (await JsonAsync(await user.GetAsync("/api/v1/sync/contacts/replaced", Token)))
+            .GetProperty("records")[0];
+
+        foreach (var record in new[] { lost, kept })
+        {
+            Assert.IsTrue(record.GetProperty("contentMissing").GetBoolean());
+            Assert.AreEqual(JsonValueKind.Null, record.GetProperty("content").ValueKind);
+        }
+
+        Assert.IsFalse(first.GetProperty("contentMissing").GetBoolean());
+        var repaired = await JsonAsync(await PutRecordAsync(
+            user, "contacts", id, "two", now, lost.GetProperty("version").GetInt64()));
+        Assert.IsFalse(repaired.GetProperty("contentMissing").GetBoolean());
+        Assert.IsGreaterThan(lost.GetProperty("version").GetInt64(), repaired.GetProperty("version").GetInt64());
+    }
+
+    // What an app holds from before the database was rebuilt or restored.
+    [TestMethod]
+    public async Task Sync_PositionTheServerCannotHaveGiven_IsToldToStartAgain()
+    {
+        var server = Server(("Access:RequireApproval", "false"));
+        using var user = Client(server, _user);
+        var added = await JsonAsync(
+            await PutRecordAsync(user, "contacts", Guid.NewGuid(), "one", DateTimeOffset.UtcNow));
+        var last = added.GetProperty("version").GetInt64();
+        var all = await JsonAsync(await user.GetAsync("/api/v1/sync/contacts", Token));
+        var list = all.GetProperty("list").GetString();
+        var files = await JsonAsync(await user.GetAsync("/api/v1/files/changes", Token));
+        Assert.AreEqual(files.GetProperty("list").GetString(), list);
+
+        // Events have none, and a position from the contacts is still one the server gave.
+        var events = await JsonAsync(await user.GetAsync($"/api/v1/sync/events?list={list}&after={last}", Token));
+        Assert.AreEqual(last, events.GetProperty("next").GetInt64());
+
+        foreach (var query in new[] { "list=another", $"list=another&after={last}", $"after={last}",
+            $"list={list}&after={last + 1}" })
+        {
+            using var response = await user.GetAsync($"/api/v1/sync/contacts?{query}", Token);
+            Assert.AreEqual(HttpStatusCode.Conflict, response.StatusCode, query);
+            Assert.AreEqual("list_reset", (await JsonAsync(response)).GetProperty("code").GetString(), query);
+        }
+    }
+
     [TestMethod]
     public async Task Sync_ChangesAndDeletes_ReachTheOtherDevice_AndTheLastEditWins()
     {
@@ -312,7 +373,9 @@ public sealed class AccountAndAdminTests : IDisposable
         second = stale.GetProperty("version").GetInt64();
 
         await AssertStatusAsync(HttpStatusCode.OK, PutRecordAsync(user, "contacts", Guid.NewGuid(), "other", start));
-        var page = await JsonAsync(await user.GetAsync($"/api/v1/sync/contacts?after={first}&limit=1", Token));
+        var list = empty.GetProperty("list").GetString();
+        var page = await JsonAsync(
+            await user.GetAsync($"/api/v1/sync/contacts?list={list}&after={first}&limit=1", Token));
         Assert.IsTrue(page.GetProperty("more").GetBoolean());
         Assert.AreEqual(second, page.GetProperty("next").GetInt64());
 

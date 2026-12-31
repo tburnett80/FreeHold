@@ -21,17 +21,24 @@ public sealed class SyncManager(
     private const int Attempts = 5;
 
     public async Task<SyncResult<ChangePage>> ListChangesAsync(
-        UserIdentity user, string kind, long after, int limit, CancellationToken cancellationToken = default)
+        UserIdentity user,
+        string kind,
+        string? list,
+        long after,
+        int limit,
+        CancellationToken cancellationToken = default)
     {
-        var account = await users.FindAsync(user.Issuer, user.Subject, cancellationToken);
-        if (account is null)
-        {
-            return new(new ChangePage([], after, false));
-        }
-
+        var account = await users.GetOrCreateAsync(user.Issuer, user.Subject, cancellationToken);
         if (IsBeingEncrypted(account))
         {
             return new(null);
+        }
+
+        var current = await records.GetListAsync(account.Id, cancellationToken);
+        var known = list is null ? after == 0 : list == current.ListId && after <= current.LastVersion;
+        if (!known)
+        {
+            return new(null, ListReset: true);
         }
 
         // One row past the limit shows whether there is another page.
@@ -49,7 +56,8 @@ public sealed class SyncManager(
             page.Add(await ToRecordAsync(account.Id, row, cancellationToken));
         }
 
-        return new(new ChangePage(page, page.Count > 0 ? page[^1].Version : after, page.Count < rows.Count));
+        var next = page.Count > 0 ? page[^1].Version : after;
+        return new(new ChangePage(current.ListId, page, next, page.Count < rows.Count));
     }
 
     public async Task<RecordWriteResult> WriteAsync(
@@ -132,6 +140,8 @@ public sealed class SyncManager(
             }
 
             var kindOfKey = version.EncryptionKey is not null;
+            var content = await ReadContentAsync(
+                account.Id, version.RecordId, kind, version.ContentId, kindOfKey, cancellationToken);
             page.Add(new ReplacedRecord(
                 version.EntryId,
                 version.RecordId,
@@ -139,10 +149,11 @@ public sealed class SyncManager(
                 version.ReplacedAt,
                 version.ReplacedAt
                     + (account.DeletedRetentionDays is { } days ? TimeSpan.FromDays(days) : retention.Period),
-                await contents.ReadAsync(account.Id, kind, version.ContentId, kindOfKey, cancellationToken) ?? [],
+                content,
                 version.EncryptionKey,
                 version.Code,
-                ContentHash(version.EncryptionKey, version.PayloadSha256)));
+                ContentHash(version.EncryptionKey, version.PayloadSha256),
+                content is null));
         }
 
         return new(new ReplacedPage(page, page.Count < found.Count ? page[^1].EntryId : null));
@@ -236,6 +247,8 @@ public sealed class SyncManager(
         var saved = false;
         try
         {
+            // Noted first, so that the file is found should the server stop before a row points to it.
+            await contents.NotePendingAsync(account.Id, write.Kind, contentId, encrypted, cancellationToken);
             await contents.SaveAsync(account.Id, write.Kind, contentId, encrypted, content, cancellationToken);
             var row = new RecordRow(
                 write.Kind, write.Id, 0, write.EditedAt, write.EditedAt, contentId, content.Length, write.Key,
@@ -263,6 +276,8 @@ public sealed class SyncManager(
             {
                 await contents.DeleteAsync(account.Id, write.Kind, contentId, encrypted, CancellationToken.None);
             }
+
+            await contents.ClearPendingAsync(account.Id, write.Kind, contentId, encrypted, CancellationToken.None);
         }
     }
 
@@ -295,30 +310,34 @@ public sealed class SyncManager(
         }
     }
 
-    private async Task<SyncRecord> ToRecordAsync(long userId, RecordRow row, CancellationToken cancellationToken)
-    {
-        byte[] content = [];
-        if (row.ErasedAt is null)
-        {
-            var found = await contents.ReadAsync(
-                userId, row.Kind, row.ContentId, row.EncryptionKey is not null, cancellationToken);
-            if (found is null)
-            {
-                logger.LogError("The content of record {RecordId} is missing.", row.Id);
-            }
+    private async Task<SyncRecord> ToRecordAsync(long userId, RecordRow row, CancellationToken cancellationToken) =>
+        ToRecord(
+            row,
+            row.ErasedAt is not null
+                ? []
+                : await ReadContentAsync(
+                    userId, row.Id, row.Kind, row.ContentId, row.EncryptionKey is not null, cancellationToken));
 
-            content = found ?? [];
+    // Null when the file is gone, which must not pass for empty content.
+    private async Task<byte[]?> ReadContentAsync(
+        long userId, Guid recordId, string kind, Guid contentId, bool encrypted, CancellationToken cancellationToken)
+    {
+        var found = await contents.ReadAsync(userId, kind, contentId, encrypted, cancellationToken);
+        if (found is null)
+        {
+            logger.LogError("The content of record {RecordId} is missing.", recordId);
         }
 
-        return ToRecord(row, content);
+        return found;
     }
 
-    private static SyncRecord ToRecord(RecordRow row, byte[] content) =>
+    private static SyncRecord ToRecord(RecordRow row, byte[]? content) =>
         new(
             row.Id, row.Version, row.EditedAt.ToUniversalTime(), row.ContentEditedAt.ToUniversalTime(), content,
             row.DeletedAt?.ToUniversalTime(), row.EncryptionKey, row.Code,
             row.DeletedAt is null ? null : row.DeleteCode,
-            row.ErasedAt is null ? ContentHash(row.EncryptionKey, row.PayloadSha256) : null);
+            row.ErasedAt is null ? ContentHash(row.EncryptionKey, row.PayloadSha256) : null,
+            content is null);
 
     // Of an encrypted record only the hash without its header is kept, and its code covers it.
     private static string? ContentHash(string? key, byte[]? hash) =>
