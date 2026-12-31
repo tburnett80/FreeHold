@@ -2,6 +2,9 @@ using System.Data.Common;
 using System.Security.Cryptography;
 using FreeHold.Api.Setup;
 using FreeHold.Core.Accessors;
+using FreeHold.Core.Accessors.Disk;
+using FreeHold.Core.Engines;
+using Moq;
 
 namespace FreeHold.Tests.Accessors;
 
@@ -275,6 +278,45 @@ public sealed class DatabaseIntegrationTests : IDisposable
         Assert.AreEqual(("", new string('0', 64)), (scrubbed.Name, Convert.ToHexStringLower(scrubbed.Sha256)));
     }
 
+    // As the server leaves them when it stops in the middle of saving a contact.
+    [TestMethod]
+    public async Task Records_ContentNeverSaved_IsRemovedOnceItsNoteIsOld()
+    {
+        var root = Directory.CreateTempSubdirectory("freehold-test-").FullName;
+        try
+        {
+            var user = await NewUserAsync();
+            var records = TestDatabase.CreateRecordAccessor(_database);
+            var contents = new DiskRecordContentAccessor(new DiskStorageSettings(root, 0));
+            var engine = new ReplacedCopyEngine(
+                _index, new Mock<IFileContentAccessor>().Object, new Mock<IThumbnailAccessor>().Object, records,
+                contents);
+            var when = new DateTimeOffset(1980, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var (saved, abandoned) = (Guid.NewGuid(), Guid.NewGuid());
+            foreach (var id in new[] { saved, abandoned })
+            {
+                await contents.NotePendingAsync(user, "contacts", id, false, Token);
+                await contents.SaveAsync(user, "contacts", id, false, new byte[] { 1 }, Token);
+            }
+
+            var row = new RecordRow("contacts", Guid.NewGuid(), 0, when, when, saved, 1, null, null);
+            await records.SaveAsync(user, row, null, null, 100, Token);
+            await File.WriteAllBytesAsync(Path.Combine(root, "pending", "not-a-note"), [], Token);
+
+            await engine.RemoveAbandonedAsync(DateTimeOffset.UtcNow.AddHours(-1), Token);
+            Assert.IsNotNull(await contents.ReadAsync(user, "contacts", abandoned, false, Token));
+
+            await engine.RemoveAbandonedAsync(DateTimeOffset.UtcNow.AddHours(1), Token);
+            Assert.IsNull(await contents.ReadAsync(user, "contacts", abandoned, false, Token));
+            Assert.IsNotNull(await contents.ReadAsync(user, "contacts", saved, false, Token));
+            Assert.IsEmpty(await contents.ListPendingAsync(DateTimeOffset.UtcNow.AddHours(1), Token));
+        }
+        finally
+        {
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [TestMethod]
     public async Task Records_KeptVersionsAndErasing_Work()
     {
@@ -297,6 +339,10 @@ public sealed class DatabaseIntegrationTests : IDisposable
         Assert.AreEqual(RecordSaveOutcome.Saved, kept.Outcome);
         Assert.AreEqual(20, await _index.GetUsedBytesAsync(user, Token));
         Assert.ContainsSingle(await records.ListChangesAsync(user, "contacts", 0, 10, Token));
+        var list = await records.GetListAsync(user, Token);
+        Assert.AreEqual((await _index.ListChangesAsync(user, 0, 1, Token)).ListId, list.ListId);
+        Assert.AreEqual(
+            (await records.ListChangesAsync(user, "contacts", 0, 10, Token))[0].Version, list.LastVersion);
         Assert.ContainsSingle(await records.ListVersionsAsync(user, Token));
         var version = keep with { ContentId = Guid.NewGuid(), EncryptionKey = "k" };
         Assert.IsTrue(await records.UpdateVersionAsync(user, version, keep.ContentId, Token));

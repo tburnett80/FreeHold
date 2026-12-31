@@ -31,8 +31,12 @@ public sealed class SyncController(ISyncManager sync, SyncLimits limits) : Contr
     private const string KeyHeader = "FreeHold-Key";
     private const string CodeHeader = "FreeHold-Code";
 
-    /// <summary>What changed since a version, deletes included.</summary>
+    /// <summary>
+    /// What changed since a version, deletes included. Start with no "list" and "after" 0, then send back the answer's
+    /// list and "next". 409 with "list_reset" means: forget what you have and start again.
+    /// </summary>
     /// <param name="kind">"contacts" or "events".</param>
+    /// <param name="list">The "list" of an earlier answer.</param>
     /// <param name="after">The "next" value of the last answer, or 0 for everything.</param>
     /// <param name="limit">The most records to return.</param>
     [HttpGet]
@@ -41,12 +45,20 @@ public sealed class SyncController(ISyncManager sync, SyncLimits limits) : Contr
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
     public async Task<IActionResult> ListAsync(
         string kind,
+        string? list = null,
         [Range(0, long.MaxValue)] long after = 0,
         [Range(1, 500)] int limit = 100,
-        CancellationToken cancellationToken = default) =>
-        (await sync.ListChangesAsync(User.GetUserIdentity(), kind, after, limit, cancellationToken)).Value is { } page
-            ? Ok(page)
-            : RefuseWhileEncrypting();
+        CancellationToken cancellationToken = default)
+    {
+        var result = await sync.ListChangesAsync(
+            User.GetUserIdentity(), kind, list, after, limit, cancellationToken);
+        if (result.ListReset)
+        {
+            return Refuse(StatusCodes.Status409Conflict, "list_reset", "Ask for the whole list again.");
+        }
+
+        return result.Value is { } page ? Ok(page) : RefuseWhileEncrypting();
+    }
 
     /// <summary>
     /// Adds or changes a record, or brings back a deleted one. The last change to arrive wins, and a version it

@@ -21,6 +21,17 @@ public abstract class RecordAccessorTests
     protected abstract IRecordAccessor Create(DbDataSource database);
 
     [TestMethod]
+    public async Task GetListAsync_ReadsTheUsersListAndHighestVersion()
+    {
+        var database = new FakeDatabase(FakeDatabase.Rows(["list", 9L]));
+
+        var list = await Create(database).GetListAsync(UserId, Token);
+
+        Assert.AreEqual(new RecordList("list", 9), list);
+        Assert.AreEqual(UserId, database.Parameters[0]["user_id"]);
+    }
+
+    [TestMethod]
     public async Task ListChangesAsync_MapsEveryColumn()
     {
         var database = new FakeDatabase(FakeDatabase.Rows(

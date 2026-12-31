@@ -355,10 +355,11 @@ public sealed class FileManager(
         try
         {
             await contents.DeleteAbandonedAsync(now - uploadRetention.Period, cancellationToken);
+            await replaced.RemoveAbandonedAsync(now - uploadRetention.Period, cancellationToken);
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            logger.LogWarning(exception, "Could not remove abandoned uploads.");
+            logger.LogWarning(exception, "Could not remove abandoned uploads and content.");
         }
 
         foreach (var user in await users.ListAsync(cancellationToken))

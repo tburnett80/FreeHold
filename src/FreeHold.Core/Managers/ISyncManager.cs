@@ -3,8 +3,17 @@ namespace FreeHold.Core.Managers;
 /// <summary>Keeps contacts and calendar entries the same on a user's devices, without reading them.</summary>
 public interface ISyncManager
 {
+    /// <summary>
+    /// What changed after a version of a list. The result says to start over when the list is not the user's, or the
+    /// version is one it has not reached: the database was rebuilt or restored since.
+    /// </summary>
     Task<SyncResult<ChangePage>> ListChangesAsync(
-        UserIdentity user, string kind, long after, int limit, CancellationToken cancellationToken = default);
+        UserIdentity user,
+        string kind,
+        string? list,
+        long after,
+        int limit,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// Stores a change. The last to arrive wins, and a version it replaces that the device had not seen is kept.
@@ -41,18 +50,20 @@ public sealed record RecordWrite(
 /// <summary>A contact or event.</summary>
 /// <param name="Version">Rises with every change to any of the user's records.</param>
 /// <param name="ContentEditedAt">When the content was edited. A delete leaves it.</param>
-/// <param name="Content">As the client sent it. Empty once erased.</param>
+/// <param name="Content">As the client sent it. Empty once erased, and null when its file is missing.</param>
+/// <param name="ContentMissing">The server has lost the content. It is not an empty record.</param>
 public sealed record SyncRecord(
     Guid Id,
     long Version,
     DateTimeOffset EditedAt,
     DateTimeOffset ContentEditedAt,
-    byte[] Content,
+    byte[]? Content,
     DateTimeOffset? DeletedAt = null,
     string? Key = null,
     string? Code = null,
     string? DeleteCode = null,
-    string? ContentSha256 = null);
+    string? ContentSha256 = null,
+    bool ContentMissing = false);
 
 public enum RecordWriteOutcome
 {
@@ -77,13 +88,14 @@ public enum RecordWriteOutcome
 public sealed record RecordWriteResult(
     RecordWriteOutcome Outcome, SyncRecord? Record = null, long? LimitBytes = null, string? CurrentKey = null);
 
-/// <summary>Null value while the account is being encrypted.</summary>
-public sealed record SyncResult<T>(T? Value)
+/// <summary>Null value while the account is being encrypted, or when the caller has to start over.</summary>
+public sealed record SyncResult<T>(T? Value, bool ListReset = false)
     where T : class;
 
+/// <param name="List">Pass back with "next". Another one means the versions start again.</param>
 /// <param name="Next">Pass as "after" to get what changed since. Stays the same when nothing has.</param>
 /// <param name="More">There is more to get now.</param>
-public sealed record ChangePage(IReadOnlyList<SyncRecord> Records, long Next, bool More);
+public sealed record ChangePage(string List, IReadOnlyList<SyncRecord> Records, long Next, bool More);
 
 /// <param name="EntryId">Names the kept version.</param>
 /// <param name="Id">The record it was.</param>
@@ -93,10 +105,11 @@ public sealed record ReplacedRecord(
     DateTimeOffset EditedAt,
     DateTimeOffset ReplacedAt,
     DateTimeOffset EraseAt,
-    byte[] Content,
+    byte[]? Content,
     string? Key,
     string? Code,
-    string? ContentSha256 = null);
+    string? ContentSha256 = null,
+    bool ContentMissing = false);
 
 public sealed record ReplacedPage(IReadOnlyList<ReplacedRecord> Records, Guid? Next);
 
