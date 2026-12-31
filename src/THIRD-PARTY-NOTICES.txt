@@ -4,6 +4,10 @@ FreeHold uses BouncyCastle.Cryptography (https://www.bouncycastle.org), under th
 BouncyCastle includes a modified version of the BZip2 compression code of the Apache Software Foundation, under the
 Apache License 2.0, further below.
 
+The web app's own notices are published with it: /app/licenses.txt, and /app/vendor/libheif/LICENSE for libheif
+(https://github.com/strukturag/libheif, built by https://github.com/catdad-experiments/libheif-js), which is used
+unmodified under the GNU Lesser General Public License.
+
 ================================================================================
 BouncyCastle.Cryptography
 ================================================================================

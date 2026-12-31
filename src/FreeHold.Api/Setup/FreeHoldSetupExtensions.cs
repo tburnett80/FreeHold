@@ -36,6 +36,7 @@ public static class FreeHoldSetupExtensions
         var access = builder.Configuration.BindValidated<AccessOptions>(AccessOptions.Section);
         var admins = builder.Configuration.BindValidated<AdminOptions>(AdminOptions.Section);
         var sync = builder.Configuration.BindValidated<SyncOptions>(SyncOptions.Section);
+        var web = builder.Configuration.BindValidated<WebOptions>(WebOptions.Section);
 
         builder.AddFreeHoldHttp();
         builder.AddFreeHoldSignIn(signIn);
@@ -45,6 +46,7 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddSingleton(TimeProvider.System);
         builder.Services.AddSingleton<ILibraryPathEngine, LibraryPathEngine>();
         builder.Services.AddFreeHoldAccess(access, admins, signIn);
+        builder.Services.AddFreeHoldWeb(web);
         builder.Services.AddSingleton(new SyncLimits(sync.MaxRecordBytes));
         builder.Services.AddScoped<ILimitEngine, LimitEngine>();
         builder.Services.AddScoped<IFileManager, FileManager>();
@@ -69,7 +71,7 @@ public static class FreeHoldSetupExtensions
         app.UseOwnResponseBuffers();
         app.Services.GetRequiredService<LargeRequestGate>().Clear();
         app.UseStatusCodePages();
-        app.UseAdminPage();
+        app.UsePages();
         app.UseAuthentication();
         app.UseAuthorization();
 
@@ -149,20 +151,36 @@ public static class FreeHoldSetupExtensions
         services.AddScoped<IAdminManager, AdminManager>();
     }
 
-    // The page holds no data. It signs in from the browser and asks the admin API, which checks every request.
-    private static void UseAdminPage(this WebApplication app)
+    private static void AddFreeHoldWeb(this IServiceCollection services, WebOptions web) =>
+        services.AddSingleton(provider =>
+        {
+            var admin = provider.GetRequiredService<AdminSignInDetails>();
+            return new WebSignInDetails(
+                admin.Authority, string.IsNullOrWhiteSpace(web.ClientId) ? admin.ClientId : web.ClientId);
+        });
+
+    // The admin page and the web app hold no data. They sign in from the browser and ask the API, which checks every
+    // request.
+    private static void UsePages(this WebApplication app)
     {
         var authority = app.Services.GetRequiredService<AdminSignInDetails>().Authority;
         var bearer = app.Services.GetRequiredService<IOptionsMonitor<JwtBearerOptions>>()
             .Get(JwtBearerDefaults.AuthenticationScheme);
         app.Use(async (context, next) =>
         {
-            if (context.Request.Path.StartsWithSegments("/admin"))
+            var path = context.Request.Path;
+            if (path == "/" && (HttpMethods.IsGet(context.Request.Method) || HttpMethods.IsHead(context.Request.Method)))
+            {
+                // Relative, so that it holds behind a proxy under whatever name the server is reached.
+                context.Response.Redirect("app/");
+                return;
+            }
+
+            if (path.StartsWithSegments("/admin") || path.StartsWithSegments("/app"))
             {
                 var sources = await ProviderOriginsAsync(authority, bearer, context.RequestAborted);
                 var headers = context.Response.Headers;
-                headers.ContentSecurityPolicy =
-                    $"default-src 'self'; connect-src 'self' {sources}; frame-ancestors 'none'; base-uri 'none'";
+                headers.ContentSecurityPolicy = ContentPolicy(path, sources);
                 headers.XContentTypeOptions = "nosniff";
                 headers["Referrer-Policy"] = "no-referrer";
                 headers.CacheControl = "no-cache";
@@ -172,6 +190,21 @@ public static class FreeHoldSetupExtensions
         });
         app.UseDefaultFiles();
         app.UseStaticFiles();
+    }
+
+    private static string ContentPolicy(PathString path, string providerSources)
+    {
+        // The web app's HEIC decoder runs in a worker of its own, and only it may compile WebAssembly.
+        if (path == "/app/heic-worker.js")
+        {
+            return "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'";
+        }
+
+        // Pictures and videos are decrypted in the browser, so they are shown from addresses the page makes.
+        var media = path.StartsWithSegments("/app")
+            ? " img-src 'self' blob: data:; media-src 'self' blob:;"
+            : "";
+        return $"default-src 'self'; connect-src 'self' {providerSources};{media} frame-ancestors 'none'; base-uri 'none'";
     }
 
     // The page reads the provider's description at the issuer, then asks for tokens wherever that says, which for

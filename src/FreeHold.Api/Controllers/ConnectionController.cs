@@ -8,6 +8,19 @@ namespace FreeHold.Api.Controllers;
 /// <param name="ClientId">The client the app signs in as.</param>
 public sealed record ConnectionDetails(string Authority, string ClientId);
 
+/// <summary>Where the web app signs in.</summary>
+public sealed record WebSignInDetails(string Authority, string ClientId);
+
+[ApiController]
+[Route("api/v1/web/sign-in")]
+public sealed class WebSignInController(WebSignInDetails signIn) : ControllerBase
+{
+    /// <summary>Open, because the web app has no token yet.</summary>
+    [HttpGet]
+    [AllowAnonymous]
+    public WebSignInDetails Get() => signIn;
+}
+
 [ApiController]
 [Route("api/v1/connection")]
 public sealed class ConnectionController(ConnectionDetails connection) : ControllerBase

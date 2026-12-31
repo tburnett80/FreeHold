@@ -32,7 +32,10 @@
       "publicClient": true,
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
-      "redirectUris": ["http://localhost:5191/admin/", "http://${FREEHOLD_HOST:localhost}:5191/admin/"],
+      "redirectUris": [
+        "http://localhost:5191/admin/", "http://${FREEHOLD_HOST:localhost}:5191/admin/",
+        "http://localhost:5191/app/", "http://${FREEHOLD_HOST:localhost}:5191/app/"
+      ],
       "webOrigins": ["http://localhost:5191", "http://${FREEHOLD_HOST:localhost}:5191"],
       "attributes": { "pkce.code.challenge.method": "S256", "post.logout.redirect.uris": "+" },
       "protocolMappers": [

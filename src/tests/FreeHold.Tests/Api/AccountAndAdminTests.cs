@@ -36,10 +36,12 @@ public sealed class AccountAndAdminTests : IDisposable
     {
         var server = Server();
         using var admin = Client(server, _admin);
-        using var user = Client(server, _user, name: "Pat Example", email: $"{_user}@example.test");
+        // Its own name too: the database keeps the people of earlier runs, and this one is looked up by name.
+        var name = $"Pat {_user}";
+        using var user = Client(server, _user, name: name, email: $"{_user}@example.test");
 
         await AssertRefusedAsync(await user.GetAsync("/api/v1/files", Token), "approval_pending");
-        var id = await IdOfAsync(admin, "Pat Example");
+        var id = await IdOfAsync(admin, name);
         Assert.AreEqual("pending", (await UserAsync(admin, id)).GetProperty("status").GetString());
         Assert.AreEqual($"{_user}@example.test", (await UserAsync(admin, id)).GetProperty("email").GetString());
 

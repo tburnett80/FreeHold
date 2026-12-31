@@ -408,6 +408,42 @@ public sealed class FilesEndpointTests : IDisposable
     }
 
     [TestMethod]
+    [DataRow(0L, 99L, 0, 100)]
+    [DataRow(150L, null, 150, 50)]
+    public async Task Download_APart_SendsOnlyThoseBytesWithoutTheChecksum(long from, long? to, int start, int length)
+    {
+        var bytes = RandomNumberGenerator.GetBytes(200);
+        var id = Guid.NewGuid();
+        using var client = Client();
+        using var upload = await UploadAsync(client, id, bytes);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/files/{id}");
+        request.Headers.Range = new RangeHeaderValue(from, to);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.PartialContent, response.StatusCode);
+        Assert.AreSequenceEqual(
+            bytes.AsSpan(start, length).ToArray(),
+            await response.Content.ReadAsByteArrayAsync(TestContext.CancellationToken));
+        Assert.AreEqual(bytes.Length, response.Content.Headers.ContentRange?.Length);
+        Assert.IsFalse(response.Headers.Concat(response.Content.Headers).Any(h => h.Key == "Content-Digest"));
+    }
+
+    [TestMethod]
+    public async Task Download_APartPastTheEnd_IsRefused()
+    {
+        var id = Guid.NewGuid();
+        using var client = Client();
+        using var upload = await UploadAsync(client, id, [1, 2, 3]);
+        using var request = new HttpRequestMessage(HttpMethod.Get, $"/api/v1/files/{id}");
+        request.Headers.Range = new RangeHeaderValue(10, null);
+
+        using var response = await client.SendAsync(request, TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.RequestedRangeNotSatisfiable, response.StatusCode);
+    }
+
+    [TestMethod]
     public async Task Download_AnotherUsersFile_IsNotFound()
     {
         var id = Guid.NewGuid();

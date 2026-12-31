@@ -168,6 +168,25 @@ A client may give each stored file one thumbnail, which it makes itself. The ser
 - A limit of a user's own comes first, then the one an admin set for everyone, then the server's settings.
 - A removed user's files and records are erased `Access__RemovedRetentionDays` (30) after the removal, by the hourly clean-up. A user named an admin since is approved again instead.
 
+## Web app
+
+`FreeHold.Web/` is a single page at `/app/` (`/` redirects there). It uses the same API as the phones and holds no data of its own.
+
+It shows one folder at a time, at `#library/<folder>`. On an account that is not encrypted it asks the server for that folder only (`files/folders`, `files?folder=`) and for the bin (`files/deleted`). The server is told no folders of encrypted files, so for those it reads the whole list of details once (`files/changes`), then only what changed, and sorts it into folders itself. Folders fill as that first read goes on. The details are opened on threads of their own and kept in the browser's database (IndexedDB), sealed with a key derived from the private key, so they stay after sign-out and only that key reads them.
+
+| Call | Effect |
+|---|---|
+| `GET /api/v1/web/sign-in` | the provider and the client the web app signs in as (`Web__ClientId`, else the admin page's). No token needed |
+| `GET /api/v1/files/{id}` with `Range` | 206 with that part, without `Content-Digest`. For playing video and reading headers |
+
+- `engines/` reads `age`, works out the same codes as the iPhone app, and sorts them into folders and names them. `accessors/` sign in, call the server, hold the key, and save or play output. `managers/` tie them together.
+- Over plain HTTP a browser offers no cryptography of its own, so `engines/plainHttp.ts` makes the `age` library use its own. Use nothing that needs a secure page without a fallback.
+- The key stays in memory. It is written to the tab's session storage only while the page unloads, and taken back only for a reload.
+- Where the page is secure (HTTPS or localhost), a service worker (`public/sw.js`) streams decrypted content to disk or a player as the page decrypts it. The worker holds no key or token. Elsewhere the whole file is gathered first.
+- A whole download is checked against the stored checksum and, on an encrypted account, the content tag. The last piece is held back until then.
+- Several files download as one zip, built in the browser.
+- HEIC pictures that the browser cannot read are decoded by `libheif` in a worker of its own. It ships unmodified in `vendor/libheif/` with its licence.
+
 ## Encryption
 
 `ENCRYPTION_API.md` has the calls, the layout on disk and how work is picked up after a crash. In short:

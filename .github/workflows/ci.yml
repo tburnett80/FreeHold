@@ -96,6 +96,9 @@ jobs:
           fi
           ./scripts/test.sh --sqlite
 
+      - name: Check the web app
+        run: ./scripts/web.sh
+
       - name: Build the server image
         env:
           VERSION: ${{ needs.version.outputs.version }}

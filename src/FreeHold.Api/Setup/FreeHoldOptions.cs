@@ -103,6 +103,15 @@ public sealed class AdminOptions
     public string? ClientId { get; set; }
 }
 
+/// <summary>The web app at /app/, where users see their own data.</summary>
+public sealed class WebOptions
+{
+    public const string Section = "Web";
+
+    /// <summary>The client it signs in as. Unset, the admin page's client.</summary>
+    public string? ClientId { get; set; }
+}
+
 /// <summary>Limits on contacts and calendar entries.</summary>
 public sealed class SyncOptions
 {

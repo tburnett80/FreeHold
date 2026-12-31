@@ -213,8 +213,8 @@ public sealed class SetupTests
             .Order();
 
         string[] expected = environment == "Development"
-            ? ["/alive", "/health", "/openapi/{documentName}.json", "api/v1/admin/sign-in", "api/v1/connection"]
-            : ["/health", "api/v1/admin/sign-in", "api/v1/connection"];
+            ? ["/alive", "/health", "/openapi/{documentName}.json", "api/v1/admin/sign-in", "api/v1/connection", "api/v1/web/sign-in"]
+            : ["/health", "api/v1/admin/sign-in", "api/v1/connection", "api/v1/web/sign-in"];
         Assert.AreSequenceEqual(expected, open);
     }
 

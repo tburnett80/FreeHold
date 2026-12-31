@@ -356,7 +356,7 @@ public sealed class FilesController(
     public async Task<IActionResult> ListFoldersAsync(CancellationToken cancellationToken = default) =>
         Ok(new FolderList(await files.ListFoldersAsync(User.GetUserIdentity(), cancellationToken)));
 
-    /// <summary>Downloads a file's content.</summary>
+    /// <summary>Downloads a file's content, or the part a "Range" header asks for.</summary>
     [HttpGet("{id:guid}")]
     [ProducesResponseType<FileStreamResult>(StatusCodes.Status200OK, MediaTypeNames.Application.Octet)]
     [ProducesResponseType<ProblemDetails>(StatusCodes.Status404NotFound)]
@@ -368,15 +368,22 @@ public sealed class FilesController(
             return Refuse(StatusCodes.Status404NotFound, "file_not_found", "You have no file with this id.");
         }
 
-        Response.Headers[ContentDigest.HeaderName] = ContentDigest.Format(download.File.Sha256);
+        // It is the checksum of what is sent, so it cannot go with a part.
+        if (!Request.Headers.ContainsKey(HeaderNames.Range))
+        {
+            Response.Headers[ContentDigest.HeaderName] = ContentDigest.Format(download.File.Sha256);
+        }
+
         Response.Headers.XContentTypeOptions = "nosniff";
         if (download.File.Key is { } key)
         {
             Response.Headers[KeyHeader] = key;
         }
 
+        // Parts let the web app play a video while it downloads, and jump around in it.
         return File(
-            download.Content, download.File.ContentType ?? MediaTypeNames.Application.Octet, download.File.Name);
+            download.Content, download.File.ContentType ?? MediaTypeNames.Application.Octet, download.File.Name,
+            enableRangeProcessing: true);
     }
 
     /// <summary>

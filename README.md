@@ -7,6 +7,10 @@ Each change to `main` publishes `ghcr.io/tburnett80/freehold` for x64 and 64-bit
 
 The version is also built into the server and is on the image's `org.opencontainers.image.version` label. It comes from the commit subjects since the last tag, so write them as one-line Conventional Commits (`feat: ...`, `fix: ...`, `feat!: ...` for a breaking change). Before 1.0, a breaking change raises the middle number and anything else the last one. Afterwards a breaking change raises the first, `feat` the middle and anything else the last. A tag pushed by hand, such as `v1.0.0`, publishes that number.
 
+## Web app
+
+Open `https://<your server>/app/` to view, download, delete and recover your files, and to view your contacts and calendar entries. On an encrypted account, choose your key backup file; the key stays in your browser. Your provider must allow `https://<your server>/app/` as a redirect address for the client named by `Web__ClientId`.
+
 ## Administration
 
 Open `https://<your server>/admin/` and sign in as a named admin to approve people, set limits, remove users and see storage use. Your provider needs a public client that uses PKCE, allows that redirect address and your server's origin, and issues tokens for `Authentication__Audience`.
@@ -58,6 +62,7 @@ Set these as environment variables on the container.
 | `Database__Provider` | `Sqlite`, `PostgreSql` or `SqlServer` | `Sqlite` |
 | `Admin__Emails__0`, `Admin__Subjects__0` | Who runs the server, by verified email address or by subject at the provider. Add `__1` and so on for more | at least one, unless approval is off |
 | `Admin__ClientId` | Client that the admin page signs in as. Its redirect address is `https://<your server>/admin/` | `Authentication__ClientId` |
+| `Web__ClientId` | Client that the web app signs in as. Its redirect address is `https://<your server>/app/` | `Admin__ClientId` |
 | `Access__RequireApproval` | New users wait for an admin. `false` lets anyone who can sign in use the server | `true` |
 | `Access__RemovedRetentionDays` | Days a removed user's data is kept | 30 |
 | `Sync__MaxRecordBytes` | The largest contact or calendar entry, photo included, as sent. A guard against abuse, at most 20 MB | 10 MB |
