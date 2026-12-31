@@ -128,7 +128,7 @@
   <dl>
     <dt>Taken</dt><dd>{when(file.takenAt)}</dd>
     <dt>Size</dt><dd>{bytes(item.files[0].sizeBytes)}</dd>
-    <dt>Folder</dt><dd>{file.folder}</dd>
+    <dt>Folder</dt><dd>{file.folder || 'Library'}</dd>
   </dl>
 
   <div class="row actions">
