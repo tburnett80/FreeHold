@@ -9,7 +9,7 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
     private const string SelectFiles =
         "SELECT public_id, storage_key, name, content_type, size_bytes, sha256, created_at, taken_at, path, group_id, "
         + "deleted_at, erased_at, content_tag, content_tag_key, encryption_key, edit_of, thumbnail_id, thumbnail_key, "
-        + "thumbnail_code, thumbnail_payload_sha256, replaced_path, replaced_thumbnail_id FROM files";
+        + "thumbnail_code, thumbnail_payload_sha256, replaced_path, replaced_thumbnail_id, version FROM files";
 
     // Text keeps the offset from UTC, which says what day it was where the photo was taken.
     private const string TakenAtFormat = "yyyy-MM-dd'T'HH:mm:sszzz";
@@ -63,33 +63,49 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         ORDER BY id {Limit}
         """;
 
+    private const string ChangesSql =
+        $"{SelectFiles} WHERE user_id = @user_id AND version > @after ORDER BY version {Limit}";
+
+    private const string ListIdSql = "SELECT list_id FROM users WHERE id = @user_id";
+
+    private const string LastVersionSql =
+        "SELECT CAST(COALESCE(MAX(version), 0) AS BIGINT) FROM files WHERE user_id = @user_id";
+
+    private const string LiveCountSql =
+        "SELECT CAST(COUNT(*) AS BIGINT) FROM files "
+        + "WHERE user_id = @user_id AND deleted_at IS NULL AND erased_at IS NULL";
+
+    private const string TouchDeletedSql =
+        "UPDATE files SET version = @last + id "
+        + "WHERE user_id = @user_id AND deleted_at IS NOT NULL AND erased_at IS NULL";
+
     private const string MarkDeletedSql =
         """
-        UPDATE files SET deleted_at = @deleted_at
+        UPDATE files SET version = @last + 1, deleted_at = @deleted_at
         WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NULL
         """;
 
     private const string RestoreSql =
         """
-        UPDATE files SET deleted_at = NULL
+        UPDATE files SET version = @last + 1, deleted_at = NULL
         WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NOT NULL AND erased_at IS NULL
         """;
 
     private const string MarkErasedSql =
         """
-        UPDATE files SET erased_at = @erased_at
+        UPDATE files SET version = @last + 1, erased_at = @erased_at
         WHERE user_id = @user_id AND public_id = @public_id AND deleted_at IS NOT NULL AND erased_at IS NULL
         """;
 
     private const string MarkExpiredErasedSql =
-        "UPDATE files SET erased_at = @erased_at "
+        "UPDATE files SET version = @last + id, erased_at = @erased_at "
         + "WHERE user_id = @user_id AND deleted_at <= @deleted_before AND erased_at IS NULL";
 
     private const string MarkAllDeletedSql =
-        "UPDATE files SET deleted_at = @erased_at WHERE user_id = @user_id AND deleted_at IS NULL";
+        "UPDATE files SET version = @last + id, deleted_at = @erased_at WHERE user_id = @user_id AND deleted_at IS NULL";
 
     private const string MarkAllErasedSql =
-        "UPDATE files SET erased_at = @erased_at WHERE user_id = @user_id AND erased_at IS NULL";
+        "UPDATE files SET version = @last + id, erased_at = @erased_at WHERE user_id = @user_id AND erased_at IS NULL";
 
     // Contacts, events and their kept versions count with the files, in bytes but not as files.
     private const string UsageSql =
@@ -132,13 +148,13 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
     // A newer edit of a file takes the place of the earlier one, which goes to the bin.
     private const string ReplaceEditSql =
         """
-        UPDATE files SET deleted_at = @deleted_at
+        UPDATE files SET version = @last + id, deleted_at = @deleted_at
         WHERE user_id = @user_id AND edit_of = @edit_of AND public_id <> @public_id AND deleted_at IS NULL
         """;
 
     private const string SwitchSql =
         """
-        UPDATE files SET name = @name, content_type = @content_type, size_bytes = @size_bytes, sha256 = @sha256,
+        UPDATE files SET version = @last + 1, name = @name, content_type = @content_type, size_bytes = @size_bytes, sha256 = @sha256,
             taken_at = @taken_at, path = @path, content_tag = @content_tag, content_tag_key = @content_tag_key,
             encryption_key = @encryption_key, replaced_path = @expected_path
         WHERE user_id = @user_id AND public_id = @public_id AND path = @expected_path AND erased_at IS NULL
@@ -147,14 +163,14 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
 
     private const string FirstThumbnailSql =
         """
-        UPDATE files SET thumbnail_id = @thumbnail_id, thumbnail_key = @key, thumbnail_code = @code,
+        UPDATE files SET version = @last + 1, thumbnail_id = @thumbnail_id, thumbnail_key = @key, thumbnail_code = @code,
             thumbnail_payload_sha256 = @payload
         WHERE user_id = @user_id AND public_id = @public_id AND erased_at IS NULL AND thumbnail_id IS NULL
         """;
 
     private const string NextThumbnailSql =
         """
-        UPDATE files SET thumbnail_id = @thumbnail_id, thumbnail_key = @key, thumbnail_code = @code,
+        UPDATE files SET version = @last + 1, thumbnail_id = @thumbnail_id, thumbnail_key = @key, thumbnail_code = @code,
             thumbnail_payload_sha256 = @payload, replaced_thumbnail_id = @expected
         WHERE user_id = @user_id AND public_id = @public_id AND erased_at IS NULL AND thumbnail_id = @expected
           AND replaced_thumbnail_id IS NULL
@@ -162,29 +178,30 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
 
     private const string ClearThumbnailSql =
         """
-        UPDATE files SET thumbnail_id = NULL, thumbnail_key = NULL, thumbnail_code = NULL,
+        UPDATE files SET version = @last + 1, thumbnail_id = NULL, thumbnail_key = NULL, thumbnail_code = NULL,
             thumbnail_payload_sha256 = NULL, replaced_thumbnail_id = @expected
         WHERE user_id = @user_id AND public_id = @public_id AND erased_at IS NULL AND thumbnail_id = @expected
           AND replaced_thumbnail_id IS NULL
         """;
 
     private const string ThumbnailCodeSql =
-        "UPDATE files SET thumbnail_code = @code "
+        "UPDATE files SET version = @last + 1, thumbnail_code = @code "
         + "WHERE user_id = @user_id AND public_id = @public_id AND thumbnail_payload_sha256 = @payload";
 
     private const string ContentTagSql =
-        "UPDATE files SET content_tag = @content_tag, content_tag_key = @key "
+        "UPDATE files SET version = @last + 1, content_tag = @content_tag, content_tag_key = @key "
         + "WHERE user_id = @user_id AND public_id = @public_id AND encryption_key IS NULL";
 
     private const string ClearReplacedSql =
-        "UPDATE files SET replaced_path = NULL, replaced_thumbnail_id = NULL "
+        "UPDATE files SET version = @last + 1, replaced_path = NULL, replaced_thumbnail_id = NULL "
         + "WHERE user_id = @user_id AND public_id = @public_id";
 
     private const string ScrubSql =
         """
-        UPDATE files SET name = '', content_type = 'application/octet-stream', sha256 = @sha256, taken_at = NULL,
+        UPDATE files SET version = @last + id, name = '', content_type = 'application/octet-stream', sha256 = @sha256, taken_at = NULL,
             path = NULL, content_tag = NULL, content_tag_key = NULL
         WHERE user_id = @user_id AND erased_at IS NOT NULL AND encryption_key IS NULL
+          AND (name <> '' OR path IS NOT NULL)
         """;
 
     private const string IdUsedSql =
@@ -197,10 +214,10 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         """
         INSERT INTO files (
             user_id, public_id, storage_key, name, content_type, size_bytes, sha256, created_at, taken_at, path,
-            group_id, content_tag, content_tag_key, encryption_key, edit_of)
+            group_id, content_tag, content_tag_key, encryption_key, edit_of, version)
         VALUES (
             @user_id, @public_id, @storage_key, @name, @content_type, @size_bytes, @sha256, @created_at, @taken_at,
-            @path, @group_id, @content_tag, @content_tag_key, @encryption_key, @edit_of)
+            @path, @group_id, @content_tag, @content_tag_key, @encryption_key, @edit_of, @version)
         """;
 
     public async Task<bool> HasCurrentTablesAsync(CancellationToken cancellationToken = default)
@@ -271,26 +288,52 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
                 NextDeletedSql, cancellationToken, ("user_id", userId), ("limit", limit), ("after", ToText(after)))
             : await QueryAsync(FirstDeletedSql, cancellationToken, ("user_id", userId), ("limit", limit));
 
+    public Task<FileChanges> ListChangesAsync(
+        long userId, long after, int limit, CancellationToken cancellationToken = default) =>
+        dataSource.RunAsync(
+            async connection =>
+            {
+                // Under the user's lock, so that the files, the count and the last version agree. Only reads.
+                await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+                await LockUserAsync(connection, transaction, userId, cancellationToken);
+                string listId;
+                await using (var read = connection.CreateCommand(ListIdSql, transaction, ("user_id", userId)))
+                {
+                    listId = (string)(await read.ExecuteScalarAsync(cancellationToken))!;
+                }
+
+                var last = await LastVersionAsync(connection, transaction, userId, cancellationToken);
+                var live = await ScalarAsync(
+                    connection, LiveCountSql, transaction, cancellationToken, ("user_id", userId));
+                await using var command = connection.CreateCommand(
+                    ChangesSql, transaction, ("user_id", userId), ("after", after), ("limit", limit));
+                await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+                return new FileChanges(listId, last, live, await ReadFilesAsync(reader, cancellationToken));
+            },
+            cancellationToken);
+
+    public Task TouchDeletedAsync(long userId, CancellationToken cancellationToken = default) =>
+        ChangeAsync(userId, TouchDeletedSql, cancellationToken);
+
     public async Task<bool> MarkDeletedAsync(
         long userId, Guid publicId, DateTimeOffset deletedAt, CancellationToken cancellationToken = default) =>
         await ChangeAsync(
+            userId,
             MarkDeletedSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("deleted_at", deletedAt)) == 1;
 
     public async Task<bool> RestoreAsync(
         long userId, Guid publicId, CancellationToken cancellationToken = default) =>
-        await ChangeAsync(
-            RestoreSql, cancellationToken, ("user_id", userId), ("public_id", ToText(publicId))) == 1;
+        await ChangeAsync(userId, RestoreSql, cancellationToken, ("public_id", ToText(publicId))) == 1;
 
     public async Task<bool> MarkErasedAsync(
         long userId, Guid publicId, DateTimeOffset erasedAt, CancellationToken cancellationToken = default) =>
         await ChangeAsync(
+            userId,
             MarkErasedSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("erased_at", erasedAt)) == 1;
 
@@ -300,17 +343,17 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         DateTimeOffset erasedAt,
         CancellationToken cancellationToken = default) =>
         ChangeAsync(
+            userId,
             MarkExpiredErasedSql,
             cancellationToken,
-            ("user_id", userId),
             ("deleted_before", deletedBefore),
             ("erased_at", erasedAt));
 
     public async Task MarkAllErasedAsync(
         long userId, DateTimeOffset erasedAt, CancellationToken cancellationToken = default)
     {
-        await ChangeAsync(MarkAllDeletedSql, cancellationToken, ("user_id", userId), ("erased_at", erasedAt));
-        await ChangeAsync(MarkAllErasedSql, cancellationToken, ("user_id", userId), ("erased_at", erasedAt));
+        await ChangeAsync(userId, MarkAllDeletedSql, cancellationToken, ("erased_at", erasedAt));
+        await ChangeAsync(userId, MarkAllErasedSql, cancellationToken, ("erased_at", erasedAt));
     }
 
     public Task<IReadOnlyList<UserUsage>> GetUsageAsync(CancellationToken cancellationToken = default) =>
@@ -390,6 +433,7 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
                     return AddFileOutcome.LimitReached;
                 }
 
+                var last = await LastVersionAsync(connection, transaction, userId, cancellationToken);
                 await using var add = connection.CreateCommand(
                     AddSql,
                     transaction,
@@ -407,7 +451,8 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
                     ("content_tag", OrNull(file.ContentTag)),
                     ("content_tag_key", OrNull(file.ContentTagKey)),
                     ("encryption_key", OrNull(file.EncryptionKey)),
-                    ("edit_of", OrNull(file.EditOf is { } original ? ToText(original) : null)));
+                    ("edit_of", OrNull(file.EditOf is { } original ? ToText(original) : null)),
+                    ("version", last + 1));
                 await add.ExecuteNonQueryAsync(cancellationToken);
                 if (file.EditOf is { } edited)
                 {
@@ -415,6 +460,7 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
                         ReplaceEditSql,
                         transaction,
                         ("user_id", userId),
+                        ("last", last + 1),
                         ("edit_of", ToText(edited)),
                         ("public_id", ToText(file.PublicId)),
                         ("deleted_at", file.CreatedAt));
@@ -449,9 +495,9 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
     public async Task<bool> SwitchContentAsync(
         long userId, FileRecord file, string expectedPath, CancellationToken cancellationToken = default) =>
         await ChangeAsync(
+            userId,
             SwitchSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(file.PublicId)),
             ("name", file.Name),
             ("content_type", file.ContentType),
@@ -473,7 +519,6 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
     {
         var parameters = new List<(string Name, object Value)>
         {
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("thumbnail_id", ToText(thumbnail.Id)),
             ("key", OrNull(thumbnail.Key)),
@@ -485,16 +530,16 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
             parameters.Add(("expected", ToText(expected)));
         }
 
-        return await ChangeAsync(
-            expectedId is null ? FirstThumbnailSql : NextThumbnailSql, cancellationToken, [.. parameters]) == 1;
+        var sql = expectedId is null ? FirstThumbnailSql : NextThumbnailSql;
+        return await ChangeAsync(userId, sql, cancellationToken, [.. parameters]) == 1;
     }
 
     public async Task<bool> ClearThumbnailAsync(
         long userId, Guid publicId, Guid expectedId, CancellationToken cancellationToken = default) =>
         await ChangeAsync(
+            userId,
             ClearThumbnailSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("expected", ToText(expectedId))) == 1;
 
@@ -505,9 +550,9 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         string code,
         CancellationToken cancellationToken = default) =>
         await ChangeAsync(
+            userId,
             ThumbnailCodeSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("payload", Convert.ToHexStringLower(payloadSha256)),
             ("code", code)) == 1;
@@ -519,18 +564,18 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         string publicKey,
         CancellationToken cancellationToken = default) =>
         ChangeAsync(
+            userId,
             ContentTagSql,
             cancellationToken,
-            ("user_id", userId),
             ("public_id", ToText(publicId)),
             ("content_tag", contentTag),
             ("key", publicKey));
 
     public Task ClearReplacedAsync(long userId, Guid publicId, CancellationToken cancellationToken = default) =>
-        ChangeAsync(ClearReplacedSql, cancellationToken, ("user_id", userId), ("public_id", ToText(publicId)));
+        ChangeAsync(userId, ClearReplacedSql, cancellationToken, ("public_id", ToText(publicId)));
 
     public Task ScrubErasedAsync(long userId, CancellationToken cancellationToken = default) =>
-        ChangeAsync(ScrubSql, cancellationToken, ("user_id", userId), ("sha256", new string('0', 64)));
+        ChangeAsync(userId, ScrubSql, cancellationToken, ("sha256", new string('0', 64)));
 
     private static string ToText(Guid id) => id.ToString("D", CultureInfo.InvariantCulture);
 
@@ -559,16 +604,32 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
             : throw new InvalidOperationException("The database returned no value where one was expected.");
     }
 
-    /// <summary>Returns the number of rows changed.</summary>
+    /// <summary>
+    /// Changes rows of one user's files, holding the user's lock so that each gets a version above all earlier ones.
+    /// Returns the number of rows changed.
+    /// </summary>
     private Task<int> ChangeAsync(
-        string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters) =>
+        long userId,
+        string sql,
+        CancellationToken cancellationToken,
+        params (string Name, object Value)[] parameters) =>
         dataSource.RunAsync(
             async connection =>
             {
-                await using var command = connection.CreateCommand(sql, null, parameters);
-                return await command.ExecuteNonQueryAsync(cancellationToken);
+                await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+                await LockUserAsync(connection, transaction, userId, cancellationToken);
+                var last = await LastVersionAsync(connection, transaction, userId, cancellationToken);
+                await using var command = connection.CreateCommand(
+                    sql, transaction, [("user_id", userId), ("last", last), .. parameters]);
+                var changed = await command.ExecuteNonQueryAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+                return changed;
             },
             cancellationToken);
+
+    private static Task<long> LastVersionAsync(
+        DbConnection connection, DbTransaction transaction, long userId, CancellationToken cancellationToken) =>
+        ScalarAsync(connection, LastVersionSql, transaction, cancellationToken, ("user_id", userId));
 
     private Task<List<FileRecord>> QueryAsync(
         string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters) =>
@@ -577,40 +638,7 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
             {
                 await using var command = connection.CreateCommand(sql, null, parameters);
                 await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-                var files = new List<FileRecord>();
-                while (await reader.ReadAsync(cancellationToken))
-                {
-                    files.Add(new FileRecord(
-                        Guid.ParseExact(reader.GetString(0), "D"),
-                        Guid.ParseExact(reader.GetString(1), "D"),
-                        reader.GetString(2),
-                        reader.GetString(3),
-                        reader.GetInt64(4),
-                        Convert.FromHexString(reader.GetString(5)),
-                        reader.GetFieldValue<DateTimeOffset>(6),
-                        Text(reader, 7) is { } taken
-                            ? DateTimeOffset.ParseExact(taken, TakenAtFormat, CultureInfo.InvariantCulture)
-                            : null,
-                        Text(reader, 8),
-                        Id(reader, 9),
-                        reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
-                        reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
-                        Text(reader, 12),
-                        Text(reader, 13),
-                        Text(reader, 14),
-                        Id(reader, 15),
-                        Id(reader, 16) is { } thumbnail
-                            ? new ThumbnailDetails(
-                                thumbnail,
-                                Text(reader, 17),
-                                Text(reader, 18),
-                                Text(reader, 19) is { } payload ? Convert.FromHexString(payload) : null)
-                            : null,
-                        Text(reader, 20),
-                        Id(reader, 21)));
-                }
-
-                return files;
+                return await ReadFilesAsync(reader, cancellationToken);
             },
             cancellationToken);
 
@@ -618,4 +646,44 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
         text.Replace("!", "!!", StringComparison.Ordinal)
             .Replace("%", "!%", StringComparison.Ordinal)
             .Replace("_", "!_", StringComparison.Ordinal);
+
+    private static async Task<List<FileRecord>> ReadFilesAsync(
+        DbDataReader reader, CancellationToken cancellationToken)
+    {
+        var files = new List<FileRecord>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            files.Add(new FileRecord(
+                Guid.ParseExact(reader.GetString(0), "D"),
+                Guid.ParseExact(reader.GetString(1), "D"),
+                reader.GetString(2),
+                reader.GetString(3),
+                reader.GetInt64(4),
+                Convert.FromHexString(reader.GetString(5)),
+                reader.GetFieldValue<DateTimeOffset>(6),
+                Text(reader, 7) is { } taken
+                    ? DateTimeOffset.ParseExact(taken, TakenAtFormat, CultureInfo.InvariantCulture)
+                    : null,
+                Text(reader, 8),
+                Id(reader, 9),
+                reader.IsDBNull(10) ? null : reader.GetFieldValue<DateTimeOffset>(10),
+                reader.IsDBNull(11) ? null : reader.GetFieldValue<DateTimeOffset>(11),
+                Text(reader, 12),
+                Text(reader, 13),
+                Text(reader, 14),
+                Id(reader, 15),
+                Id(reader, 16) is { } thumbnail
+                    ? new ThumbnailDetails(
+                        thumbnail,
+                        Text(reader, 17),
+                        Text(reader, 18),
+                        Text(reader, 19) is { } payload ? Convert.FromHexString(payload) : null)
+                    : null,
+                Text(reader, 20),
+                Id(reader, 21),
+                reader.GetInt64(22)));
+        }
+
+        return files;
+    }
 }

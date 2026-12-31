@@ -195,6 +195,21 @@ Erasing marks the row first, so nothing can restore the file, then moves the con
 
 An erase cut short, by a crash or a full disk, is finished when the client asks again or at the next clean-up.
 
+## Listing what changed
+
+So that a client can keep its own copy of a user's list, every write to a file's row gives it the next `version` among that user's files, under the same lock as adding a file, so a lower version never appears after a higher one. Background work counts too: encryption, key swaps, thumbnails, the bin's clean-up.
+
+`GET /api/v1/files/changes?list={list}&after={version}&limit={1 to 500, default 500}` answers `{ "list", "files", "next", "more", "liveCount" }`.
+
+- `files` are in the order they changed. A file that is stored or in the bin is as the other lists give it; an erased one is only `{ "id", "erased": true }`.
+- Send `list` and `next` with the following request. `list` is opaque text. When nothing changed, `files` is empty and `next` equals `after`.
+- The first request has no `list` and `after=0`. It may include erased files.
+- `more` says to ask again now. A file that changes during paging comes again later: the latest entry for an id wins.
+- `liveCount` counts files neither deleted nor erased. A client whose own count differs after the last page should start again.
+- 409 `list_reset`: the list is not this one, `after` is higher than any version, or `after` is above 0 without a `list`. The client forgets its copy and asks as the first time.
+
+A rebuilt database makes new lists by itself. One restored from a backup cannot be told apart from the one it was, so whoever restores it gives every user a new list (`README.md`).
+
 ## Contact and calendar sync
 
 The server detects changes without reading content. `{kind}` is `contacts` or `events`. `ENCRYPTION_API.md` has what an encrypted account adds.

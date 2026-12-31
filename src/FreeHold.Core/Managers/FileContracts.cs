@@ -102,6 +102,20 @@ public sealed record StoredFile(
     string? Key = null,
     byte[]? Info = null);
 
+/// <summary>A file in a list of changes whose content is gone for good. Nothing else is said about it.</summary>
+public sealed record ErasedFile(Guid Id)
+{
+    public bool Erased => true;
+}
+
+/// <param name="List">Names the list these versions belong to. Send it back with "next".</param>
+/// <param name="Files">In the order they changed. Each is a <see cref="StoredFile"/> or an
+/// <see cref="ErasedFile"/>.</param>
+/// <param name="Next">Pass as "after" to get what changed since.</param>
+/// <param name="More">Whether there are more changes to get now.</param>
+/// <param name="LiveCount">How many files are neither deleted nor erased.</param>
+public sealed record FileChangePage(string List, IReadOnlyList<object> Files, long Next, bool More, long LiveCount);
+
 /// <param name="Next">Pass as "after" to get the next page. Null on the last page.</param>
 public sealed record FilePage(IReadOnlyList<StoredFile> Files, Guid? Next);
 

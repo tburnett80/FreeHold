@@ -326,6 +326,30 @@ public sealed class FilesController(
             : Ok(page);
     }
 
+    /// <summary>
+    /// Lists what changed among the caller's files, those in the bin and erased too. Ask first with no list and
+    /// "after" 0, then send back the answer's list and "next". 409 with "list_reset" means: forget what you have and
+    /// ask as the first time.
+    /// </summary>
+    /// <param name="list">The "list" of an earlier answer.</param>
+    /// <param name="after">The "next" of an earlier answer.</param>
+    /// <param name="limit">The most files to return.</param>
+    [HttpGet("changes")]
+    [ProducesResponseType<FileChangePage>(StatusCodes.Status200OK)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status400BadRequest)]
+    [ProducesResponseType<ProblemDetails>(StatusCodes.Status409Conflict)]
+    public async Task<IActionResult> ListChangesAsync(
+        string? list = null,
+        [Range(0, long.MaxValue)] long after = 0,
+        [Range(1, 500)] int limit = 500,
+        CancellationToken cancellationToken = default)
+    {
+        var page = await files.ListChangesAsync(User.GetUserIdentity(), list, after, limit, cancellationToken);
+        return page is null
+            ? Refuse(StatusCodes.Status409Conflict, "list_reset", "Ask for the whole list again.")
+            : Ok(page);
+    }
+
     /// <summary>Lists the folders that hold the caller's files, and the folders above those.</summary>
     [HttpGet("folders")]
     [ProducesResponseType<FolderList>(StatusCodes.Status200OK)]

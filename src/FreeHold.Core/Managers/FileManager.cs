@@ -175,6 +175,33 @@ public sealed class FileManager(
         return await ToPageAsync(files, limit, RetentionOf(record), cancellationToken);
     }
 
+    public async Task<FileChangePage?> ListChangesAsync(
+        UserIdentity user, string? list, long after, int limit, CancellationToken cancellationToken = default)
+    {
+        var record = await users.GetOrCreateAsync(user.Issuer, user.Subject, cancellationToken);
+
+        // One extra shows whether there is another page.
+        var changes = await index.ListChangesAsync(record.Id, after, limit + 1, cancellationToken);
+        var known = list is null ? after == 0 : list == changes.ListId && after <= changes.LastVersion;
+        if (!known)
+        {
+            return null;
+        }
+
+        var kept = RetentionOf(record);
+        var page = new List<object>();
+        var next = after;
+        foreach (var file in changes.Files.Take(limit))
+        {
+            page.Add(file.ErasedAt is null
+                ? await ToStoredFileAsync(file, kept, cancellationToken)
+                : new ErasedFile(file.PublicId));
+            next = file.Version;
+        }
+
+        return new FileChangePage(changes.ListId, page, next, changes.Files.Count > limit, changes.LiveCount);
+    }
+
     public async Task<IReadOnlyList<string>> ListFoldersAsync(
         UserIdentity user, CancellationToken cancellationToken = default)
     {

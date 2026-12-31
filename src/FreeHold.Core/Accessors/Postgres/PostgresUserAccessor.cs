@@ -18,8 +18,8 @@ public sealed class PostgresUserAccessor(DbDataSource dataSource, TimeProvider t
 
     private const string CreateSql =
         """
-        INSERT INTO users (public_id, issuer, subject, status, created_at)
-        VALUES (@public_id, @issuer, @subject, @status, @created_at)
+        INSERT INTO users (public_id, issuer, subject, status, created_at, list_id)
+        VALUES (@public_id, @issuer, @subject, @status, @created_at, @list_id)
         ON CONFLICT (issuer, subject) DO NOTHING
         """;
 
@@ -90,7 +90,8 @@ public sealed class PostgresUserAccessor(DbDataSource dataSource, TimeProvider t
             ("issuer", issuer),
             ("subject", subject),
             ("status", ToText(UserStatus.Pending)),
-            ("created_at", timeProvider.GetUtcNow()));
+            ("created_at", timeProvider.GetUtcNow()),
+            ("list_id", ToText(Guid.NewGuid())));
 
         return await FindAsync(issuer, subject, cancellationToken)
             ?? throw new InvalidOperationException("The user was not found after being created.");

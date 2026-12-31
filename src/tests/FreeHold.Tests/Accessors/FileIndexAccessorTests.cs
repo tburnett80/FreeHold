@@ -93,7 +93,7 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task AddAsync_FileWithoutOptionalValues_SendsNulls()
     {
-        var database = new FakeDatabase(UserId, null, 0L, 0L, null);
+        var database = new FakeDatabase(UserId, null, 0L, 0L, 0L, null);
 
         await Create(database).AddAsync(
             UserId, File with { TakenAt = null, Path = null, GroupId = null }, 100, TestContext.CancellationToken);
@@ -145,15 +145,15 @@ public abstract class FileIndexAccessorTests
     [DataRow(0, false)]
     public async Task MarkDeletedAsync_ByRowsChanged_SaysWhetherTheFileWasThere(int rows, bool expected)
     {
-        var database = new FakeDatabase(rows);
+        var database = new FakeDatabase(UserId, 0L, rows);
         var now = new DateTimeOffset(2030, 5, 6, 7, 8, 9, TimeSpan.Zero);
 
         var marked = await Create(database)
             .MarkDeletedAsync(UserId, File.PublicId, now, TestContext.CancellationToken);
 
         Assert.AreEqual(expected, marked);
-        Assert.AreEqual(now, database.Parameters[0]["deleted_at"]);
-        Assert.AreEqual(UserId, database.Parameters[0]["user_id"]);
+        Assert.AreEqual(now, database.Parameters[^1]["deleted_at"]);
+        Assert.AreEqual(UserId, database.Parameters[^1]["user_id"]);
     }
 
     [TestMethod]
@@ -214,7 +214,7 @@ public abstract class FileIndexAccessorTests
     [DataRow(0, false)]
     public async Task RestoreAndMarkErased_ByRowsChanged_SayWhetherTheFileWasInTheBin(int rows, bool expected)
     {
-        var database = new FakeDatabase(rows, rows);
+        var database = new FakeDatabase(UserId, 0L, rows, UserId, 0L, rows);
         var accessor = Create(database);
 
         Assert.AreEqual(expected, await accessor.RestoreAsync(UserId, File.PublicId, TestContext.CancellationToken));
@@ -228,12 +228,13 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task MarkAllErasedAsync_DeletesThenErasesTheUsersFiles()
     {
-        var database = new FakeDatabase(1, 1);
+        var database = new FakeDatabase(UserId, 0L, 1, UserId, 0L, 1);
 
         await Create(database).MarkAllErasedAsync(UserId, File.CreatedAt, TestContext.CancellationToken);
 
-        Assert.Contains("SET deleted_at", database.Log[0]);
-        Assert.Contains("SET erased_at", database.Log[1]);
+        var updates = database.Log.Where(sql => sql.StartsWith("UPDATE", StringComparison.Ordinal)).ToList();
+        Assert.Contains("deleted_at = @erased_at", updates[0]);
+        Assert.Contains("erased_at = @erased_at", updates[1]);
         Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
     }
 
@@ -250,14 +251,42 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task MarkExpiredErasedAsync_PassesBothTimes()
     {
-        var database = new FakeDatabase(3);
+        var database = new FakeDatabase(UserId, 0L, 3);
         var cutoff = new DateTimeOffset(2030, 1, 1, 0, 0, 0, TimeSpan.Zero);
 
         await Create(database)
             .MarkExpiredErasedAsync(UserId, cutoff, cutoff.AddDays(30), TestContext.CancellationToken);
 
-        Assert.AreEqual(cutoff, database.Parameters[0]["deleted_before"]);
-        Assert.AreEqual(cutoff.AddDays(30), database.Parameters[0]["erased_at"]);
+        Assert.AreEqual(cutoff, database.Parameters[^1]["deleted_before"]);
+        Assert.AreEqual(cutoff.AddDays(30), database.Parameters[^1]["erased_at"]);
+    }
+
+    [TestMethod]
+    public async Task ListChangesAsync_ReadsEverythingUnderTheUsersLock()
+    {
+        var changed = File with { Version = 9 };
+        var database = new FakeDatabase(UserId, "list", 9L, 1L, FakeDatabase.Rows(Row(changed)));
+
+        var changes = await Create(database).ListChangesAsync(UserId, 3, 5, TestContext.CancellationToken);
+
+        Assert.AreEqual("list", changes.ListId);
+        Assert.AreEqual(9, changes.LastVersion);
+        Assert.AreEqual(1, changes.LiveCount);
+        Assert.AreEqual(9, Assert.ContainsSingle(changes.Files).Version);
+        Assert.AreEqual(3L, database.Parameters[^1]["after"]);
+        Assert.Contains(LockClause, database.Log[1]);
+        Assert.IsTrue(database.Parameters.TrueForAll(p => Equals(p["user_id"], UserId)));
+    }
+
+    [TestMethod]
+    public async Task TouchDeletedAsync_GivesTheBinsFilesVersionsAboveTheLast()
+    {
+        var database = new FakeDatabase(UserId, 41L, 2);
+
+        await Create(database).TouchDeletedAsync(UserId, TestContext.CancellationToken);
+
+        Assert.AreEqual(41L, database.Parameters[^1]["last"]);
+        Assert.AreEqual("COMMIT", database.Log[^1]);
     }
 
     [TestMethod]
@@ -274,7 +303,7 @@ public abstract class FileIndexAccessorTests
     [DataRow(61L, AddFileOutcome.LimitReached)]
     public async Task AddAsync_ByUsedSpace_AddsOnlyWithinTheLimit(long used, AddFileOutcome expected)
     {
-        var database = new FakeDatabase(UserId, null, 0L, used, null);
+        var database = new FakeDatabase(UserId, null, 0L, used, 0L, null);
 
         var outcome = await Create(database)
             .AddAsync(UserId, File, 100, TestContext.CancellationToken);
@@ -289,7 +318,7 @@ public abstract class FileIndexAccessorTests
     [TestMethod]
     public async Task AddAsync_NewFile_SendsEveryColumn()
     {
-        var database = new FakeDatabase(UserId, null, 0L, 0L, null);
+        var database = new FakeDatabase(UserId, null, 0L, 0L, 0L, null);
 
         await Create(database).AddAsync(UserId, File, 100, TestContext.CancellationToken);
 
@@ -310,6 +339,7 @@ public abstract class FileIndexAccessorTests
             ["content_tag_key"] = DBNull.Value,
             ["encryption_key"] = DBNull.Value,
             ["edit_of"] = DBNull.Value,
+            ["version"] = 1L,
         };
         Assert.AreEquivalent(expected.ToList(), database.Parameters[^1].ToList());
     }
@@ -369,7 +399,7 @@ public abstract class FileIndexAccessorTests
     public async Task EveryFileQuery_IsLimitedToTheUser()
     {
         var database = new FakeDatabase(
-            FakeDatabase.Rows(), FakeDatabase.Rows(), FakeDatabase.Rows(), 0L, UserId, null, 0L, 0L, null, UserId, 0L);
+            FakeDatabase.Rows(), FakeDatabase.Rows(), FakeDatabase.Rows(), 0L, UserId, null, 0L, 0L, 0L, null, UserId, 0L);
         var accessor = Create(database);
         var token = TestContext.CancellationToken;
 
@@ -413,6 +443,7 @@ public abstract class FileIndexAccessorTests
             file.Thumbnail?.PayloadSha256 is { } payload ? Convert.ToHexStringLower(payload) : null,
             file.ReplacedPath,
             file.ReplacedThumbnailId?.ToString(),
+            file.Version,
         ];
 }
 

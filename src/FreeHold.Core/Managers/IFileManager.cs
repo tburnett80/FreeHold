@@ -26,6 +26,13 @@ public interface IFileManager
         CancellationToken cancellationToken = default);
 
     /// <summary>Every folder that holds one of the user's files, and the folders above those, in order.</summary>
+    /// <summary>
+    /// The user's files changed after a version. Null when the caller has to start again from nothing: the list it
+    /// names is not the user's, or the version is one the list has not reached.
+    /// </summary>
+    Task<FileChangePage?> ListChangesAsync(
+        UserIdentity user, string? list, long after, int limit, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<string>> ListFoldersAsync(UserIdentity user, CancellationToken cancellationToken = default);
 
     /// <summary>Returns null when the user has no such file. The caller disposes the content stream.</summary>
