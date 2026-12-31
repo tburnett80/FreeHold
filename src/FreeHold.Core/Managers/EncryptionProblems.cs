@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using FreeHold.Core.Telemetry;
 
 namespace FreeHold.Core.Managers;
 
@@ -11,7 +12,14 @@ public sealed class EncryptionProblems
     private readonly ConcurrentDictionary<(long UserId, FailedItem Item), bool> _failed = new();
     private readonly ConcurrentDictionary<long, string> _errors = new();
 
-    public void Fail(long userId, FailedItem item) => _failed[(userId, item)] = true;
+    public void Fail(long userId, FailedItem item)
+    {
+        // Counted once, however often it is found again.
+        if (_failed.TryAdd((userId, item), true))
+        {
+            FreeHoldSignals.EncryptionItemFailed(item.Reason);
+        }
+    }
 
     public bool HasFailed(long userId, string type, Guid id) =>
         _failed.Keys.Any(key => key.UserId == userId && key.Item.Type == type && key.Item.Id == id);

@@ -35,6 +35,13 @@ export function folderNameProblem(name: string): string | null {
   return null;
 }
 
+/** Whether a folder is shown inside "Library": one photo backup makes at the top, a year's or "Undated", or one below it. */
+export const inLibrary = (path: string): boolean => /^(\d{4}|Undated)(\/|$)/.test(path);
+
+/** Why a folder at the top cannot take a name: it is that of one of the three always there. */
+export const topNameProblem = (name: string): string | null =>
+  ['contacts', 'calendar', 'library'].includes(sameName(name)) ? `"${name}" is already there.` : null;
+
 export function folderProblem(path: string): string | null {
   const parts = path.split('/');
   if (parts.length > 10 || path.length > 500) return 'That folder is too deep or its path too long.';

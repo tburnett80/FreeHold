@@ -1,5 +1,6 @@
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Managers;
+using FreeHold.Core.Telemetry;
 
 namespace FreeHold.Api.Setup;
 
@@ -31,8 +32,10 @@ internal sealed class EncryptionWorker(
             await using var scope = scopes.CreateAsyncScope();
             try
             {
-                await scope.ServiceProvider.GetRequiredService<IEncryptionManager>()
-                    .ProcessPendingAsync(stoppingToken);
+                await FreeHoldSignals.RunJobAsync(
+                    "encryption",
+                    () => scope.ServiceProvider.GetRequiredService<IEncryptionManager>()
+                        .ProcessPendingAsync(stoppingToken));
             }
             catch (Exception exception) when (exception is not OperationCanceledException)
             {

@@ -69,7 +69,7 @@
           <option value="dark">Dark</option>
         </select>
       </label>
-      <a href="#library">Your files</a>
+      <a href="#files">Your files</a>
       <button onclick={() => run(() => app.session.signOut())}>Sign out</button>
     </span>
   </header>

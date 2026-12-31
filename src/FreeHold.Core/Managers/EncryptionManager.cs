@@ -1,9 +1,11 @@
+using System.Diagnostics;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Engines;
+using FreeHold.Core.Telemetry;
 using Microsoft.Extensions.Logging;
 
 namespace FreeHold.Core.Managers;
@@ -492,6 +494,9 @@ public sealed class EncryptionManager(
                 account.Id, folder with { Key = headers.Key, Info = item.Info }, cancellationToken);
         }
 
+        FreeHoldSignals.EncryptionItemsDone(
+            (headers.Files?.Count ?? 0) + (headers.Thumbnails?.Count ?? 0) + (headers.Records?.Count ?? 0)
+            + (headers.Replaced?.Count ?? 0) + (headers.Folders?.Count ?? 0) - skipped.Count);
         await replaced.RemoveAllAsync(account.Id, cancellationToken);
         await FinishReplacementAsync(account, cancellationToken);
         var (filesLeft, thumbnailsLeft, recordsLeft, foldersLeft) = await CountAsync(account, cancellationToken);
@@ -525,8 +530,17 @@ public sealed class EncryptionManager(
 
     public async Task ProcessPendingAsync(CancellationToken cancellationToken = default)
     {
-        foreach (var account in await users.ListAsync(cancellationToken))
+        var accounts = await users.ListAsync(cancellationToken);
+        FreeHoldSignals.EncryptionPass(
+            accounts.Count(a => a.Encryption is EncryptionState.Converting or EncryptionState.Signing
+                or EncryptionState.Replacing or EncryptionState.Cancelling));
+        foreach (var account in accounts)
         {
+            // A trace only for an account that has work waiting.
+            using var activity = account.Encryption is EncryptionState.Off or EncryptionState.On
+                ? null
+                : FreeHoldSignals.Source.StartActivity("encryption.account");
+            activity?.SetTag(FreeHoldSignals.UserIdTag, account.PublicId);
             try
             {
                 switch (account.Encryption)
@@ -743,6 +757,11 @@ public sealed class EncryptionManager(
                         default:
                             await ConvertVersionAsync(account.Id, item.Version!, key, cancellationToken);
                             break;
+                    }
+
+                    if (item.Folder is null)
+                    {
+                        FreeHoldSignals.EncryptionItemsDone(1);
                     }
                 }
                 catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException

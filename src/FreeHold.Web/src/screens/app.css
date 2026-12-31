@@ -33,6 +33,9 @@ button.danger { color: var(--danger); }
 .warning { background: var(--warning-back); border-radius: 6px; padding: 0.5rem 0.75rem; }
 .row { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }
 .spread { justify-content: space-between; }
+.path { display: flex; flex-wrap: wrap; gap: 0.4rem; align-items: center; margin-bottom: 0.5rem; font-size: 1.15rem; }
+.path a { color: var(--muted); text-decoration: none; }
+.path a[aria-current] { color: var(--text); font-weight: 600; }
 .list { list-style: none; margin: 0; padding: 0; }
 .list li { border-top: 1px solid var(--line); }
 dl { display: grid; grid-template-columns: minmax(7rem, max-content) 1fr; gap: 0.25rem 1rem; margin: 0; }

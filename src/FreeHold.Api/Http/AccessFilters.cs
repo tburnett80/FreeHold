@@ -1,4 +1,5 @@
 using FreeHold.Core.Managers;
+using FreeHold.Core.Telemetry;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
 
@@ -29,6 +30,7 @@ internal sealed class AccessFilter(IAccessManager access) : IAsyncAuthorizationF
         };
         if (code is not null)
         {
+            FreeHoldSignals.AccessRefused(code);
             context.Result = Refusals.Forbidden(code, detail!);
         }
     }

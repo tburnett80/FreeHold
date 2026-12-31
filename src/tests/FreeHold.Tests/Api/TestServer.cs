@@ -59,6 +59,9 @@ internal sealed class TestServer : WebApplicationFactory<Program>
     /// <summary>Set to leave the connection string out, as someone relying on its default would.</summary>
     public bool NoConnectionString { get; init; }
 
+    /// <summary>Set to change the registrations further, after the ones below.</summary>
+    public Action<IServiceCollection>? Registrations { get; set; }
+
     public TestServer With(string setting, string value)
     {
         _settings[setting] = value;
@@ -164,6 +167,8 @@ internal sealed class TestServer : WebApplicationFactory<Program>
                     options.Configuration = provider;
                 });
             }
+
+            Registrations?.Invoke(services);
         });
     }
 

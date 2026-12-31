@@ -1,5 +1,6 @@
 using FreeHold.Core.Accessors;
 using FreeHold.Core.Managers;
+using FreeHold.Core.Telemetry;
 
 namespace FreeHold.Api.Setup;
 
@@ -18,7 +19,9 @@ internal sealed class BinCleanup(
             await using var scope = scopes.CreateAsyncScope();
             try
             {
-                await scope.ServiceProvider.GetRequiredService<IFileManager>().EraseExpiredAsync(stoppingToken);
+                await FreeHoldSignals.RunJobAsync(
+                    "bin_cleanup",
+                    () => scope.ServiceProvider.GetRequiredService<IFileManager>().EraseExpiredAsync(stoppingToken));
             }
             catch (DataStoreException exception)
             {

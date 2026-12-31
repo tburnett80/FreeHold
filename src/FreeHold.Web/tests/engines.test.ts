@@ -1,5 +1,5 @@
 import { sourceOf } from '../src/engines/about.ts';
-import { canReceive } from '../src/engines/naming.ts';
+import { canReceive, inLibrary, topNameProblem } from '../src/engines/naming.ts';
 import { asText, audioType, viewOf } from '../src/engines/view.ts';
 import { armor, Encrypter } from 'age-encryption';
 import { describe, expect, it } from 'vitest';
@@ -319,6 +319,18 @@ describe('view', () => {
 
   it('asText_Binary_IsNull', () => {
     expect(asText(new Uint8Array([0x50, 0x4b, 0, 1]), false)).toBeNull();
+  });
+});
+
+describe('the top folders', () => {
+  it('keeps what photo backup makes, and what is in it, inside the Library', () => {
+    expect(['2026', '2026/12', '2026/Trip', 'Undated'].every(inLibrary)).toBe(true);
+    expect(['', 'Documents', 'Undated scans', '20260', 'Trips/2026'].some(inLibrary)).toBe(false);
+  });
+
+  it('refuses the names of the three folders that are always there', () => {
+    expect(['Contacts', 'calendar', 'LIBRARY'].map(topNameProblem).every(Boolean)).toBe(true);
+    expect(topNameProblem('Documents')).toBeNull();
   });
 });
 

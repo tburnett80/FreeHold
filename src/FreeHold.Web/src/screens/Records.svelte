@@ -68,6 +68,12 @@
   void load();
 </script>
 
+<nav class="path" aria-label="Folder">
+  <a href="#files">My files</a>
+  <span aria-hidden="true">›</span>
+  <a href="#{kind}" aria-current="page">{kind === 'contacts' ? 'Contacts' : 'Calendar'}</a>
+</nav>
+
 <div class="row spread bar">
   <span class="muted">
     {loading ? 'Loading…' : many(found.length, kind === 'contacts' ? 'contact' : 'event') + (encrypted ? ', decrypted in this browser' : '')}

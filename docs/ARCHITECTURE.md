@@ -24,7 +24,7 @@ Application (Web API, CLI)
 src/FreeHold.Api              Web API: controllers, HTTP concerns, startup wiring
 src/FreeHold.Core             class library: Managers, Engines, Accessors, DTOs
 src/FreeHold.AppHost          Aspire: starts the server and its containers locally
-src/FreeHold.ServiceDefaults  health checks, logging and metrics setup for the API
+src/FreeHold.ServiceDefaults  health checks, logging and telemetry setup for the API
 src/tests/FreeHold.Tests      one test project (see TESTING.md)
 dev/                          settings for local development and test containers
 scripts/                      Bash scripts; test.sh runs the tests in a container
