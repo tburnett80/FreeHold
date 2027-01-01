@@ -41,6 +41,9 @@ mkdir -p test-artifacts
 # Join the network of compose.test.yaml when it is running.
 services=()
 network=
+admin=
+[ "$provider" != PostgreSql ] \
+    || admin="Host=postgres;Database=postgres;Username=postgres;Password=local-test-only"
 if [ "$mode" != unit ] && docker network inspect freehold-test >/dev/null 2>&1; then
     network=yes
     services=(--network freehold-test -e FREEHOLD_TEST_KEYCLOAK=http://keycloak:8080)
@@ -49,6 +52,8 @@ fi
 # SQLite is a file that the tests create, so it needs no service.
 if [ "$mode" = all ] && { [ -n "$network" ] || [ "$provider" = Sqlite ]; }; then
     services+=(-e "FREEHOLD_TEST_DATABASE_PROVIDER=$provider" -e "FREEHOLD_TEST_DATABASE=$connection")
+    # For the tests of updates, which make databases and accounts of their own.
+    services+=(-e "FREEHOLD_TEST_DATABASE_ADMIN=$admin")
 fi
 
 # The small tmpfs is for tests that fill a disk.

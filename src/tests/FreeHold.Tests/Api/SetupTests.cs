@@ -6,6 +6,8 @@ using FreeHold.Core.Accessors.Postgres;
 using FreeHold.Core.Accessors.Sqlite;
 using FreeHold.Core.Accessors.SqlServer;
 using FreeHold.Core.Managers;
+using FreeHold.Api.Setup;
+using FreeHold.Tests.Accessors;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Routing;
@@ -64,7 +66,7 @@ public sealed class SetupTests
     {
         using var server = new TestServer();
         var looked = new TaskCompletionSource();
-        server.Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>()))
+        server.DatabaseUpdates.Setup(d => d.FindVersionAsync(It.IsAny<CancellationToken>()))
             .ThrowsAsync(new DataStoreException("No database.", new TimeoutException()));
         server.Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>()))
             .Callback(() => looked.SetResult())
@@ -81,11 +83,47 @@ public sealed class SetupTests
     public void Startup_TablesFromAnEarlierVersion_StopsWithAnExplanation()
     {
         using var server = new TestServer();
-        server.Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
+        server.DatabaseUpdates.Setup(d => d.FindVersionAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync((int?)null);
+        server.DatabaseUpdates.Setup(d => d.HasFirstTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(false);
 
         var failure = Assert.ThrowsExactly<InvalidOperationException>(() => server.CreateClient());
 
         Assert.Contains("earlier version", failure.Message);
+    }
+
+    [TestMethod]
+    public async Task Startup_SqliteDatabaseOfNumber1_IsUpdatedBeforeItAnswers()
+    {
+        using var server = new TestServer
+        {
+            DatabaseConnection = "",
+            Registrations = services => services.AddSingleton(
+                DatabaseUpdateScripts.Read(typeof(SetupTests).Assembly, "fixtures/Updates/Sqlite/")),
+        };
+        server.With("ConnectionStrings:FreeHold", server.SqliteConnection);
+        await FirstTables.CreateSqliteAsync(server.SqliteConnection, TestContext.CancellationToken);
+        using var client = server.CreateClient();
+
+        using var response = await client.GetAsync("/health", TestContext.CancellationToken);
+
+        Assert.AreEqual(HttpStatusCode.OK, response.StatusCode);
+        var database = server.Services.GetRequiredService<IDatabaseUpdateAccessor>();
+        Assert.AreEqual(3, await database.FindVersionAsync(TestContext.CancellationToken));
+    }
+
+    [TestMethod]
+    [DataRow("PostgreSql", "Host=database.invalid", typeof(PostgresDatabaseUpdateAccessor))]
+    [DataRow("SqlServer", "Server=database.invalid", typeof(SqlServerDatabaseUpdateAccessor))]
+    public void Services_ByDatabaseProvider_UpdateThatDatabase(string provider, string connection, Type expected)
+    {
+        using var server = new TestServer { DatabaseConnection = connection };
+        server.With("Database:Provider", provider).With("ConnectionStrings:FreeHoldUpdates", connection);
+        // Nothing is there to connect to.
+        server.Registrations = services => services.Remove(
+            services.Single(s => s.ImplementationType?.Name == "DatabaseUpdateStartup"));
+
+        Assert.IsInstanceOfType(server.Services.GetRequiredService<IDatabaseUpdateAccessor>(), expected);
     }
 
     [TestMethod]

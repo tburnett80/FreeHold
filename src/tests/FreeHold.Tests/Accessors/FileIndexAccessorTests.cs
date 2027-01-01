@@ -28,8 +28,6 @@ public abstract class FileIndexAccessorTests
     protected abstract string LockClause { get; }
 
     /// <summary>What the database says about a column it does not have.</summary>
-    protected abstract DbException MissingColumn { get; }
-
     protected abstract IFileIndexAccessor Create(DbDataSource database);
 
     /// <summary>What this database is asked to match, for a folder with characters that could be wildcards.</summary>
@@ -168,32 +166,6 @@ public abstract class FileIndexAccessorTests
 
         Assert.AreSequenceEqual(
             new[] { new DeletedContent(first, "7/2029/12/a.jpg", first), new DeletedContent(second, null) }, deleted);
-    }
-
-    [TestMethod]
-    public async Task HasCurrentTablesAsync_EveryColumnThere_IsTrue()
-    {
-        var database = new FakeDatabase(FakeDatabase.Rows());
-
-        Assert.IsTrue(await Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
-        Assert.Contains("erased_at", database.Log[0]);
-    }
-
-    [TestMethod]
-    public async Task HasCurrentTablesAsync_ColumnMissing_IsFalse()
-    {
-        var database = new FakeDatabase(MissingColumn);
-
-        Assert.IsFalse(await Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
-    }
-
-    [TestMethod]
-    public async Task HasCurrentTablesAsync_OtherFailure_IsReported()
-    {
-        var database = new FakeDatabase(new TimeoutException());
-
-        await Assert.ThrowsExactlyAsync<DataStoreException>(
-            () => Create(database).HasCurrentTablesAsync(TestContext.CancellationToken));
     }
 
     [TestMethod]

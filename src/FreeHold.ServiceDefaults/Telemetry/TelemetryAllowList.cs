@@ -27,6 +27,6 @@ public static class TelemetryAllowList
     /// <summary>The placeholders a log message may send the value of. A test reads the messages in the code.</summary>
     public static readonly IReadOnlySet<string> LogPlaceholders = new HashSet<string>(StringComparer.Ordinal)
     {
-        "FileId", "StorageKey", "RecordId", "Id", "Type", "Reason", "Error",
+        "FileId", "StorageKey", "RecordId", "Id", "Type", "Reason", "Error", "Version",
     };
 }

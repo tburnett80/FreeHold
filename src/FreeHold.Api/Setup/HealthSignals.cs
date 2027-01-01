@@ -5,7 +5,7 @@ namespace FreeHold.Api.Setup;
 
 /// <summary>Looks every half minute whether the database answers and how much room the disk has left.</summary>
 internal sealed class HealthSignals(
-    IFileIndexAccessor files, IFileContentAccessor contents, TimeProvider timeProvider) : BackgroundService
+    IDatabaseUpdateAccessor database, IFileContentAccessor contents, TimeProvider timeProvider) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -14,8 +14,8 @@ internal sealed class HealthSignals(
         {
             try
             {
-                // Reads no rows.
-                await files.HasCurrentTablesAsync(stoppingToken);
+                // Reads next to nothing.
+                await database.FindVersionAsync(stoppingToken);
                 FreeHoldSignals.DatabaseReachable(true);
             }
             catch (DataStoreException)

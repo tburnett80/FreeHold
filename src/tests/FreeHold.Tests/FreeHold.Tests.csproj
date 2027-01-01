@@ -13,6 +13,8 @@
 
   <ItemGroup>
     <None Include="Engines/age-testdata/*;Engines/age-app/*" CopyToOutputDirectory="PreserveNewest" />
+    <!-- The tables of number 1, and updates that only the tests have. -->
+    <EmbeddedResource Include="Accessors/Fixtures/**/*.sql" LogicalName="fixtures/%(RecursiveDir)%(Filename).sql" />
   </ItemGroup>
 
   <ItemGroup>

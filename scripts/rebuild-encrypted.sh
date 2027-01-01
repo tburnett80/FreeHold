@@ -20,10 +20,24 @@ if [ $# -ne 4 ]; then
 fi
 
 key=$1 storage=$2 user=$3 out=$4
-for tool in age jq sha256sum; do
+for tool in age jq; do
     command -v "$tool" >/dev/null || { echo "$tool is not installed." >&2; exit 2; }
 done
+# Older Macs have shasum and no sha256sum.
+if command -v sha256sum >/dev/null; then
+    sha256=(sha256sum)
+elif command -v shasum >/dev/null; then
+    sha256=(shasum -a 256)
+else
+    echo "sha256sum is not installed." >&2
+    exit 2
+fi
 [ -r "$key" ] || { echo "Cannot read the key file." >&2; exit 2; }
+if LC_ALL=C grep -q -e 'BEGIN AGE ENCRYPTED FILE' -e '^age-encryption.org/' "$key"; then
+    echo "The key file is locked with a password. Open it first, and delete the opened copy afterwards:" >&2
+    echo "  age --decrypt --output opened-key.txt $(printf '%q' "$key")" >&2
+    exit 2
+fi
 [[ $user =~ ^[0-9]+$ ]] || { echo "USER_NUMBER is a number." >&2; exit 2; }
 [ -d "$storage/library/$user" ] || [ -d "$storage/records/$user" ] || { echo "Nothing is stored for that user." >&2; exit 2; }
 if [ -d "$out" ] && [ -n "$(ls -A "$out")" ]; then
@@ -32,12 +46,21 @@ if [ -d "$out" ] && [ -n "$(ls -A "$out")" ]; then
 fi
 mkdir -p "$out"
 
-# A part of a path that cannot lead out of the output folder.
+# A part of a path that cannot lead out of the output folder, and that a disk can hold: names end at 255 bytes there.
 safe_part() {
-    local part=${1//[[:cntrl:]]/_}
+    local LC_ALL=C
+    local part=${1//[[:cntrl:]]/_} extension="" keep
     part=${part//\//_}
     case $part in "" | . | ..) part=_ ;; esac
-    printf '%s' "${part:0:200}"
+    if [ ${#part} -gt 240 ]; then
+        if [[ $part == ?*.* ]]; then extension=.${part##*.}; fi
+        if [ ${#extension} -gt 20 ]; then extension=; fi
+        keep=$((240 - ${#extension}))
+        # Not in the middle of a character of several bytes.
+        while [[ ${part:keep:1} == [$'\x80'-$'\xbf'] ]]; do keep=$((keep - 1)); done
+        part=${part:0:keep}$extension
+    fi
+    printf '%s' "$part"
 }
 
 # The path, with a number added when something is there already.
@@ -67,10 +90,17 @@ while IFS= read -r -d '' info; do
         continue
     fi
 
+    if ! jq -e 'type == "object"' <<<"$details" >/dev/null 2>&1; then
+        echo "Its details cannot be read: ${info#"$storage"/}" >&2
+        failed=$((failed + 1))
+        continue
+    fi
+
     name=$(jq -r '.name // "file"' <<<"$details")
     folder=$(jq -r '.folder // (if .takenAt then .takenAt[0:4] + "/" + .takenAt[5:7] else "Undated" end)' <<<"$details")
     expected=$(jq -r '.sha256 // ""' <<<"$details")
-    if [ "$(jq -r '.editOf // ""' <<<"$details")" != "" ]; then
+    # The iPhone app has already put "(edited)" in the name of an edited photo.
+    if [ "$(jq -r '.editOf // ""' <<<"$details")" != "" ] && [[ $name != *"(edited)"* ]]; then
         if [[ $name == ?*.* ]]; then name="${name%.*} (edited).${name##*.}"; else name="$name (edited)"; fi
     fi
 
@@ -78,9 +108,16 @@ while IFS= read -r -d '' info; do
     if [ "$folder" = / ]; then folder=; fi
 
     target=$out/files
-    IFS=/ read -r -a parts <<<"$folder"
-    for part in "${parts[@]}"; do
-        target=$target/$(safe_part "$part")
+    IFS=/ read -r -a parts <<<"${folder//[[:cntrl:]]/_}"
+    for part in ${parts[@]+"${parts[@]}"}; do
+        part=$(safe_part "$part")
+        # A file may already have the folder's name.
+        next=$target/$part n=1
+        while [ -e "$next" ] && [ ! -d "$next" ]; do
+            n=$((n + 1))
+            next="$target/$part ($n)"
+        done
+        target=$next
     done
 
     if ! age --decrypt --identity "$key" --output "$partial" "$content" 2>/dev/null; then
@@ -90,15 +127,30 @@ while IFS= read -r -d '' info; do
         continue
     fi
 
-    if [ -n "$expected" ] && [ "$(sha256sum <"$partial" | cut -d' ' -f1)" != "$expected" ]; then
+    if [ -n "$expected" ] && [ "$("${sha256[@]}" <"$partial" | cut -d' ' -f1)" != "$expected" ]; then
         echo "Not what was uploaded (wrong checksum): ${content#"$storage"/}" >&2
         failed=$((failed + 1))
     fi
 
-    mkdir -p -- "$target"
-    mv -- "$partial" "$(free_path "$target" "$(safe_part "$name")")"
-    files=$((files + 1))
+    # One item that cannot be written must not stop the rest.
+    if mkdir -p -- "$target" && mv -- "$partial" "$(free_path "$target" "$(safe_part "$name")")"; then
+        files=$((files + 1))
+    else
+        echo "Could not be written: ${content#"$storage"/}" >&2
+        failed=$((failed + 1))
+        rm -f -- "$partial"
+    fi
 done < <(if [ -d "$storage/library/$user" ]; then find "$storage/library/$user" -type f -name '*.info.age' -print0; fi)
+
+# Content whose details file is not in the copy has no name, and must not be left out without a word.
+while IFS= read -r -d '' content; do
+    if [ ! -e "${content%.age}.info.age" ]; then
+        echo "No details file, so not recovered: ${content#"$storage"/}" >&2
+        failed=$((failed + 1))
+    fi
+done < <(if [ -d "$storage/library/$user" ]; then
+    find "$storage/library/$user" -type f -path '*/??/*.age' ! -name '*.info.age' -size +0 -print0
+fi)
 
 for kind in contacts events; do
     [ -d "$storage/records/$user/$kind" ] || continue

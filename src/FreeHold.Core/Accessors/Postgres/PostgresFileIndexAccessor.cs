@@ -220,20 +220,6 @@ public sealed class PostgresFileIndexAccessor(DbDataSource dataSource) : IFileIn
             @path, @group_id, @content_tag, @content_tag_key, @encryption_key, @edit_of, @version)
         """;
 
-    public async Task<bool> HasCurrentTablesAsync(CancellationToken cancellationToken = default)
-    {
-        try
-        {
-            // Reads no rows, but names every column.
-            await QueryAsync($"{SelectFiles} WHERE 1 = 0", cancellationToken);
-            return true;
-        }
-        catch (DataStoreException exception) when (exception.InnerException is DbException { SqlState: "42703" })
-        {
-            return false;
-        }
-    }
-
     public async Task<FileRecord?> FindAsync(
         long userId, Guid publicId, CancellationToken cancellationToken = default)
     {
