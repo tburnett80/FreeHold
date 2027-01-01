@@ -1,5 +1,5 @@
--- Tables the FreeHold server expects on SQLite. The server runs this to create a database file that is missing, and
--- never changes one that exists, so a change here reaches only new databases.
+-- Tables the FreeHold server expects on SQLite. The server runs this to create a database file that is missing. A
+-- database that exists is changed only by the scripts in Updates/, so a change here needs one of those too.
 --
 -- The same tables as the shared script for the other databases, in FreeHoldHub's database/schema.sql. Change them
 -- together. Ids that are GUIDs and checksums are stored as text:
@@ -111,3 +111,10 @@ CREATE TABLE record_versions (
     replaced_content_id VARCHAR(36),
     UNIQUE (user_id, public_id)
 );
+
+-- The number of these tables. A database with a lower one is updated, see the server's Setup/Updates/.
+CREATE TABLE schema_updates (
+    version INTEGER NOT NULL PRIMARY KEY
+);
+
+INSERT INTO schema_updates (version) VALUES (1);

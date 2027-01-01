@@ -30,7 +30,7 @@ dev/                          settings for local development and test containers
 scripts/                      Bash scripts; test.sh runs the tests in a container
 ```
 
-- The schema and data scripts for PostgreSQL and SQL Server live beside this repository, in `../database/`, with an image per database that applies them. The server never runs them. SQLite's table script is in `src/FreeHold.Api/Setup/`, and the server runs it to create a missing database.
+- The schema and data scripts for PostgreSQL and SQL Server live beside this repository, in `../database/`, with an image per database that applies them. The server never runs them: it updates existing databases with its own scripts in `src/FreeHold.Api/Setup/Updates/`. SQLite's table script is in `src/FreeHold.Api/Setup/`, and the server runs it to create a missing database.
 - Layers and Accessor implementations are separated by namespace inside `FreeHold.Core`, not by project (for example `FreeHold.Core.Accessors.Postgres`).
 - `FreeHold.Core` has no HTTP or ASP.NET Core dependencies. The API extracts what it needs from the request (user identity, headers, body stream) and passes it into the core as parameters.
 - `FreeHold.AppHost` is for local development only and is never deployed. Containers the server needs, such as a database or Redis, are added there.

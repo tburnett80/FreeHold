@@ -3,11 +3,6 @@ namespace FreeHold.Core.Accessors;
 /// <summary>Knows which files exist and who owns them. Every call is limited to one user.</summary>
 public interface IFileIndexAccessor
 {
-    /// <summary>
-    /// False when the files table lacks columns this server needs, as in a database made by an earlier version.
-    /// </summary>
-    Task<bool> HasCurrentTablesAsync(CancellationToken cancellationToken = default);
-
     /// <summary>Finds a file, also one that was deleted.</summary>
     Task<FileRecord?> FindAsync(long userId, Guid publicId, CancellationToken cancellationToken = default);
 

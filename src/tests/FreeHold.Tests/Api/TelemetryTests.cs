@@ -263,8 +263,6 @@ public sealed partial class TelemetryTests
     public async Task BackgroundWork_AndHealth_AreMeasured()
     {
         using var server = Server(new TestServer());
-        server.Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>()))
-            .ReturnsAsync(true);
         using var client = server.CreateClient();
         var meters = server.Services.GetRequiredService<MeterProvider>();
         await FreeHoldSignals.RunJobAsync("test_job", () => Task.CompletedTask);

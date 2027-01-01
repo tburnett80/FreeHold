@@ -18,6 +18,8 @@
   <ItemGroup>
     <!-- Run by the server to create a SQLite database that is missing. -->
     <EmbeddedResource Include="Setup/sqlite-schema.sql" LogicalName="sqlite-schema.sql" />
+    <!-- Applied by the server to databases that already exist. See Setup/Updates/README.md. -->
+    <EmbeddedResource Include="Setup/Updates/**/*.sql" LogicalName="updates/%(RecursiveDir)%(Filename).sql" />
   </ItemGroup>
 
   <ItemGroup>

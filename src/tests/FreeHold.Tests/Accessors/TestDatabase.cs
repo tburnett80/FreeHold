@@ -88,6 +88,14 @@ internal static class TestDatabase
         _ => new PostgresFileIndexAccessor(database),
     };
 
+    /// <summary>Reads only: updates are made by the tests that have databases of their own.</summary>
+    public static IDatabaseUpdateAccessor CreateDatabaseUpdateAccessor(DbDataSource database) => Provider switch
+    {
+        DatabaseProvider.Sqlite => new SqliteDatabaseUpdateAccessor(database, database, ""),
+        DatabaseProvider.SqlServer => new SqlServerDatabaseUpdateAccessor(database, database),
+        _ => new PostgresDatabaseUpdateAccessor(database, database),
+    };
+
     public static IRecordAccessor CreateRecordAccessor(DbDataSource database) => Provider switch
     {
         DatabaseProvider.Sqlite => new SqliteRecordAccessor(database),

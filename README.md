@@ -55,7 +55,11 @@ Traces and log messages carry FreeHold's id for the user, and ids of files, so t
 
 ## Upgrading
 
-The server never changes an existing database. A version that needs new tables does not start on an old one.
+A new version updates the database's tables by itself when it starts, from any version since 0.4.0. Back up first. Each update is made whole or not at all, and the server does not start if one fails: its log says why. With SQLite, the database is first copied to `freehold.db.before-<number>.bak` beside it.
+
+PostgreSQL and SQL Server need an account that may change the tables, apart from the limited one the server works with: set `ConnectionStrings__FreeHoldUpdates`. The server uses it only for updates and closes it before serving anyone.
+
+To go back to an earlier version after the tables were updated, restore the copy or backup made before, then run the `UPDATE` under Backups. Version 0.5.4 and earlier cannot tell that a database is newer than they are, so do not start one on updated tables.
 
 ## Backups
 
@@ -78,6 +82,7 @@ Set these as environment variables on the container.
 | `Authentication__AllowHttp` | Accept a provider over plain HTTP, such as on a home network with no certificate. Sign-in tokens then cross that network unprotected | `false` |
 | `Authentication__ClientId` | Client that the mobile apps sign in as at your provider. The server tells it to them | required |
 | `ConnectionStrings__FreeHold` | Database connection string. For SQLite, the database file, as `Data Source=` and a full path | SQLite: `freehold.db` in `Storage__RootPath` (`/data/freehold.db`). Others: required |
+| `ConnectionStrings__FreeHoldUpdates` | Account that may change the tables, used only to update them at start. Not used by SQLite | `ConnectionStrings__FreeHold` |
 | `Database__Provider` | `Sqlite`, `PostgreSql` or `SqlServer` | `Sqlite` |
 | `Admin__Emails__0`, `Admin__Subjects__0` | Who runs the server, by verified email address or by subject at the provider. Add `__1` and so on for more | at least one, unless approval is off |
 | `Admin__ClientId` | Client that the web app signs in as from its Admin page. Its redirect address is `https://<your server>/admin/` | `Authentication__ClientId` |
@@ -95,6 +100,6 @@ Set these as environment variables on the container.
 | `Telemetry__Enabled` | Send traces, metrics and logs to your collector. See Telemetry | `false` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | The collector's address, such as `http://collector:4317`. The other [standard variables](https://opentelemetry.io/docs/specs/otel/protocol/exporter/) apply too | required with telemetry on |
 
-With SQLite, the server creates the database file and its tables when the file is missing, so there is nothing to set up: give it the three `Authentication__` settings and a volume at `/data`, which holds the database and the files. A folder of this computer mounted there must be writable by user 1654. The server never changes an existing database.
+With SQLite, the server creates the database file and its tables when the file is missing, so there is nothing to set up: give it the three `Authentication__` settings and a volume at `/data`, which holds the database and the files. A folder of this computer mounted there must be writable by user 1654. An existing one is only updated, as under Upgrading.
 
 For PostgreSQL and SQL Server, the server does not create the tables. The `database/` folder beside this repository has a script that installs them into an empty database (`install.sh`), and an image for each that comes with them.

@@ -23,3 +23,7 @@ public sealed class OffsetMismatchException(long received) : Exception("The uplo
 
 /// <summary>An upload was given up: it stopped arriving, or a newer call took it over.</summary>
 public sealed class UploadStalledException() : Exception("The upload stopped arriving.");
+
+/// <summary>The database refused a change because the account lacks the right to make it.</summary>
+public sealed class DatabaseAccessDeniedException(Exception innerException)
+    : Exception("The database account may not change the tables.", innerException);

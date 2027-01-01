@@ -44,6 +44,15 @@ public sealed class DatabaseOptions
 
     [Required(ErrorMessage = $"ConnectionStrings:{Name} is not set.")]
     public string ConnectionString { get; set; } = "";
+
+    /// <summary>The name of the optional connection string that updates to the tables are made with.</summary>
+    public const string UpdatesName = "FreeHoldUpdates";
+
+    /// <summary>
+    /// For an account that may change the tables. Null: updates use <see cref="ConnectionString"/>. SQLite has no
+    /// accounts, so it does not use this.
+    /// </summary>
+    public string? UpdatesConnectionString { get; set; }
 }
 
 public sealed class StorageOptions

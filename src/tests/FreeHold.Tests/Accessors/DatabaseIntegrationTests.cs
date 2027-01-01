@@ -365,8 +365,14 @@ public sealed class DatabaseIntegrationTests : IDisposable
     }
 
     [TestMethod]
-    public async Task HasCurrentTablesAsync_TablesOfThisVersion_IsTrue() =>
-        Assert.IsTrue(await _index.HasCurrentTablesAsync(Token));
+    public async Task DatabaseUpdates_NewDatabase_HasTheNumberOfItsTables()
+    {
+        // With the server's own account, as at every start.
+        var updates = TestDatabase.CreateDatabaseUpdateAccessor(_database);
+
+        Assert.AreEqual(1, await updates.FindVersionAsync(Token));
+        Assert.IsTrue(await updates.HasFirstTablesAsync(Token));
+    }
 
     [TestMethod]
     public async Task Files_LongestAllowedName_Fits()

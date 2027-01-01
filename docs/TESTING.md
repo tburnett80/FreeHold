@@ -53,6 +53,8 @@ The tests use PostgreSQL unless told otherwise. SQLite is the server's default d
 
 To check that everything also works on SQL Server, build `freehold-sqlserver:local` (see `../database/sqlserver/README.md`), start the services with `docker compose -f compose.test.yaml --profile sqlserver up -d --wait`, then run the tests with `--sqlserver`. This is done on occasion, when the developer asks for it. It is most useful after changing SQL, Accessors or the schema. It uses the free Developer edition under Microsoft's licence terms.
 
+The tests of updates to a PostgreSQL database make databases and accounts of their own, as its administrator. They run only with PostgreSQL.
+
 The database is kept in memory. Restarting its container empties it and creates the tables again.
 
 | Command | Runs |

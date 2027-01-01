@@ -45,10 +45,12 @@ internal sealed class TestServer : WebApplicationFactory<Program>
 
     public Mock<IFileIndexAccessor> Index { get; } = new();
 
+    public Mock<IDatabaseUpdateAccessor> DatabaseUpdates { get; } = new();
+
     public TestServer()
     {
         // What the server asks of the database as it starts.
-        Index.Setup(i => i.HasCurrentTablesAsync(It.IsAny<CancellationToken>())).ReturnsAsync(true);
+        DatabaseUpdates.Setup(d => d.FindVersionAsync(It.IsAny<CancellationToken>())).ReturnsAsync(1);
         Index.Setup(i => i.ListErasedAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
         Users.Setup(u => u.ListAsync(It.IsAny<CancellationToken>())).ReturnsAsync([]);
     }
@@ -156,6 +158,7 @@ internal sealed class TestServer : WebApplicationFactory<Program>
             {
                 services.Replace(ServiceDescriptor.Singleton(Users.Object));
                 services.Replace(ServiceDescriptor.Singleton(Index.Object));
+                services.Replace(ServiceDescriptor.Singleton(DatabaseUpdates.Object));
             }
 
             if (Authority is null)

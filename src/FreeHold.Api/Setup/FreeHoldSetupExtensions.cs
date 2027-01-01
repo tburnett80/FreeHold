@@ -30,8 +30,13 @@ public static class FreeHoldSetupExtensions
         var storage = builder.Configuration.BindValidated<StorageOptions>(StorageOptions.Section);
         var database = builder.Configuration.BindValidated<DatabaseOptions>(
             DatabaseOptions.Section,
-            options => options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name)
-                ?? DefaultConnectionString(options.Provider, storage));
+            options =>
+            {
+                options.ConnectionString = builder.Configuration.GetConnectionString(DatabaseOptions.Name)
+                    ?? DefaultConnectionString(options.Provider, storage);
+                options.UpdatesConnectionString =
+                    builder.Configuration.GetConnectionString(DatabaseOptions.UpdatesName);
+            });
 
         var access = builder.Configuration.BindValidated<AccessOptions>(AccessOptions.Section);
         var admins = builder.Configuration.BindValidated<AdminOptions>(AdminOptions.Section);
@@ -58,7 +63,8 @@ public static class FreeHoldSetupExtensions
         builder.Services.AddSingleton<IAgeEngine, AgeEngine>();
         builder.Services.AddSingleton<EncryptionProblems>();
         // In this order, after a SQLite database has been created where there was none.
-        builder.Services.AddHostedService<DatabaseTablesCheck>();
+        builder.Services.AddSingleton<IDatabaseUpdateManager, DatabaseUpdateManager>();
+        builder.Services.AddHostedService<DatabaseUpdateStartup>();
         builder.Services.AddHostedService<BinCleanup>();
         builder.Services.AddHostedService<EncryptionWorker>();
 
@@ -260,10 +266,16 @@ public static class FreeHoldSetupExtensions
         services.AddSingleton<IFolderAccessor, DiskFolderAccessor>();
     }
 
-    // The server only uses the database; its tables are created separately. SQLite is the exception (see
-    // docs/STANDARDS.md).
+    // The server uses the database, and updates the tables of an existing one. Creating them is done separately,
+    // except for SQLite (see docs/STANDARDS.md).
     private static void AddFreeHoldDatabase(this IServiceCollection services, DatabaseOptions database)
     {
+        services.AddSingleton(_ => DatabaseUpdateScripts.Read(database.Provider));
+
+        // An account of its own for updates, if one is set. An empty setting counts as none.
+        var updates = string.IsNullOrWhiteSpace(database.UpdatesConnectionString)
+            ? database.ConnectionString
+            : database.UpdatesConnectionString;
         switch (database.Provider)
         {
             case DatabaseProvider.Sqlite:
@@ -276,18 +288,32 @@ public static class FreeHoldSetupExtensions
                 services.AddSingleton<IUserAccessor, SqliteUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, SqliteFileIndexAccessor>();
                 services.AddSingleton<IRecordAccessor, SqliteRecordAccessor>();
+                services.AddSingleton<IDatabaseUpdateAccessor>(provider => new SqliteDatabaseUpdateAccessor(
+                    provider.GetRequiredService<DbDataSource>(),
+                    CreateSqliteUpdateSource(database.ConnectionString),
+                    new SqliteConnectionStringBuilder(database.ConnectionString).DataSource));
                 break;
             case DatabaseProvider.PostgreSql:
                 services.AddSingleton<DbDataSource>(_ => NpgsqlDataSource.Create(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, PostgresUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, PostgresFileIndexAccessor>();
                 services.AddSingleton<IRecordAccessor, PostgresRecordAccessor>();
+                // Not pooled, so that the connection that may change tables is closed once the updates are made.
+                services.AddSingleton<IDatabaseUpdateAccessor>(provider => new PostgresDatabaseUpdateAccessor(
+                    provider.GetRequiredService<DbDataSource>(),
+                    NpgsqlDataSource.Create(
+                        new NpgsqlConnectionStringBuilder(updates) { Pooling = false, CommandTimeout = 0 })));
                 break;
             case DatabaseProvider.SqlServer:
                 services.AddSingleton(_ => SqlClientFactory.Instance.CreateDataSource(database.ConnectionString));
                 services.AddSingleton<IUserAccessor, SqlServerUserAccessor>();
                 services.AddSingleton<IFileIndexAccessor, SqlServerFileIndexAccessor>();
                 services.AddSingleton<IRecordAccessor, SqlServerRecordAccessor>();
+                services.AddSingleton<IDatabaseUpdateAccessor>(provider => new SqlServerDatabaseUpdateAccessor(
+                    provider.GetRequiredService<DbDataSource>(),
+                    SqlClientFactory.Instance.CreateDataSource(
+                        new SqlConnectionStringBuilder(updates) { Pooling = false, CommandTimeout = 0 }
+                            .ConnectionString)));
                 break;
             default:
                 throw new InvalidOperationException($"Unknown database provider: {database.Provider}.");
@@ -301,6 +327,17 @@ public static class FreeHoldSetupExtensions
         {
             Mode = SqliteOpenMode.ReadWrite,
             ForeignKeys = true,
+        }.ConnectionString);
+
+    // References are checked at the end of an update instead, so that a table can be built again. Nothing is pooled
+    // and nothing times out.
+    private static DbDataSource CreateSqliteUpdateSource(string connectionString) =>
+        SqliteFactory.Instance.CreateDataSource(new SqliteConnectionStringBuilder(connectionString)
+        {
+            Mode = SqliteOpenMode.ReadWrite,
+            ForeignKeys = false,
+            Pooling = false,
+            DefaultTimeout = 0,
         }.ConnectionString);
 
     // SQLite is only a file, so it can go beside the stored files: /data/freehold.db in the server's image. The other

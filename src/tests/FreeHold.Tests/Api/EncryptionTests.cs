@@ -492,7 +492,17 @@ public sealed class EncryptionTests
         foreach (var path in Directory.EnumerateFiles(_server.StorageRoot, "*", SearchOption.AllDirectories))
         {
             Assert.DoesNotContain("holiday", path);
-            var text = Encoding.Latin1.GetString(File.ReadAllBytes(path));
+            byte[] content;
+            try
+            {
+                content = File.ReadAllBytes(path);
+            }
+            catch (FileNotFoundException)
+            {
+                continue; // The server's cleaning of the bin, which runs alongside, removes a file of its own.
+            }
+
+            var text = Encoding.Latin1.GetString(content);
             Assert.DoesNotContain("marker", text, path);
             Assert.DoesNotContain("holiday", text, path);
         }
